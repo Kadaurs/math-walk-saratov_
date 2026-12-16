@@ -1,0 +1,1091 @@
+
+
+===== FILE: backend/app/services/ai_tutor.py =====
+"""Сервис ИИ-наставника: фильтры, лимиты, провайдер, логирование."""
+from __future__ import annotations
+
+import logging
+import re
+import time
+from dataclasses import dataclass
+from typing import Any
+
+import httpx
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.config import get_settings
+from app.models import AIRequestLog, ChatMessage, Point, User
+
+logger = logging.getLogger(__name__)
+
+SYSTEM_PROMPT = (
+    "Ты — добрый помощник для ученика 2–4 класса на математической прогулке по Саратову. "
+    "Ты НИКОГДА не называешь числовой ответ задачи. "
+    "На просьбу сказать ответ отвечай: "
+    "«Я не могу назвать ответ, но давай решим вместе. С чего начнём?» "
+    "Ты задаёшь наводящие вопросы, хвалишь за старание, объясняешь простыми словами. "
+    "Задачи бывают разные: в одно действие, в два-три действия, на время, "
+    "на разные единицы измерения (метры, сантиметры, рубли, часы), с лишними данными. "
+    "Помогай ребёнку отличать важное от лишнего и выбирать правильное действие. "
+    "Если ученик грубит или говорит не по теме, мягко возвращай его к задаче. "
+    "Отвечай коротко: 1–3 предложения."
+)
+
+PROFANITY = {
+    "дурак", "дура", "идиот", "идиотка", "тупой", "тупая", "блин",
+    "чёрт", "черт", "капец", "фигня", "отстань", "надоел", "надоела",
+}
+
+REFUSAL_ANSWER = (
+    "Я не могу назвать ответ, но давай решим вместе. С чего начнём?"
+)
+LIMIT_REACHED_TEXT = "Давай попробуем ещё раз с новыми силами"
+OFFTOPIC_RETURN = (
+    "Давай вернёмся к задаче — у нас ещё есть интересные шаги впереди. "
+    "Что тебе подсказывает условие?"
+)
+
+_ANSWER_REQUEST_RE = re.compile(
+    r"\b(скажи|назови|дай|подскажи)\b[^.?!]{0,20}\b(ответ|решение|число|цифр)",
+    re.IGNORECASE,
+)
+
+
+@dataclass
+class TutorReply:
+    """Результат ответа наставника."""
+
+    reply: str
+    messages_left: int
+    auto: bool
+
+
+def _contains_profanity(text: str) -> bool:
+    """Проверяет на нецензурную/грубую лексику (простой фильтр)."""
+    lowered = text.lower()
+    return any(word in lowered for word in PROFANITY)
+
+
+def _is_answer_request(text: str) -> bool:
+    """Просит ли ученик назвать числовой ответ."""
+    return bool(_ANSWER_REQUEST_RE.search(text))
+
+
+def _is_offtopic(text: str, task_text: str) -> bool:
+    """Офтопик — если ни одного математического/предметного слова."""
+    math_words = {
+        # Арифметика
+        "сколько", "слож", "выч", "плюс", "минус", "задач", "услов",
+        "ответ", "реш", "чисел", "цифр", "перв", "втор", "трет",
+        "больше", "меньше", "всего", "итог", "сумм", "разност",
+        "умнож", "дел", "груп", "цвет",
+        # Время
+        "час", "минут", "секунд", "утр", "вечер", "день", "сутк",
+        # Единицы измерения
+        "метр", "сантиметр", "километр", "миллиметр",
+        "грамм", "килограмм", "литр",
+        # Деньги
+        "рубл", "стоил", "цена", "стоимость", "копе",
+        # Предметные слова из задач
+        "машин", "цветов", "людей", "шаров", "колонн", "спектакл",
+        "тюльпан", "клумб", "фонар", "арк", "фотограф",
+    }
+    lowered = text.lower()
+    if any(w in lowered for w in math_words):
+        return False
+    # Короткие приветствия/эмоции — не офтопик
+    if len(lowered.split()) <= 2:
+        return False
+    return True
+
+
+def _leaks_answer(reply: str, point: Point) -> bool:
+    """Проверяет, не назван ли в ответе правильный числовой ответ."""
+    if point.task_type != "numeric":
+        return False
+    try:
+        correct = int(point.correct_answer)
+    except (TypeError, ValueError):
+        return False
+    return bool(re.search(rf"\b{correct}\b", reply))
+
+
+class AITutorService:
+    """Наставник: провайдер (реальный или эмулятор) + фильтры + логирование."""
+
+    def __init__(self, db: AsyncSession) -> None:
+        self.db = db
+        self.settings = get_settings()
+
+    async def _count_manual(self, user_id: int, point_id: int) -> int:
+        """Сколько ручных сообщений ученика по точке."""
+        result = await self.db.execute(
+            select(func.count(ChatMessage.id)).where(
+                ChatMessage.user_id == user_id,
+                ChatMessage.point_id == point_id,
+                ChatMessage.role == "user",
+                ChatMessage.is_auto.is_(False),
+            )
+        )
+        return int(result.scalar_one())
+
+    async def _history(
+        self, user_id: int, point_id: int, limit: int = 10
+    ) -> list[ChatMessage]:
+        """Последние сообщения диалога (в обратном порядке из БД — переворачиваем)."""
+        result = await self.db.execute(
+            select(ChatMessage)
+            .where(ChatMessage.user_id == user_id, ChatMessage.point_id == point_id)
+            .order_by(ChatMessage.created_at.desc())
+            .limit(limit)
+        )
+        return list(reversed(result.scalars().all()))
+
+    async def _call_provider(
+        self, messages: list[dict[str, str]]
+    ) -> tuple[str, dict[str, Any]]:
+        """Вызов провайдера. Возвращает (reply, raw) или бросает исключение."""
+        if not self.settings.ai_enabled:
+            # Эмулятор: реагирует наводящими вопросами
+            last_user = next(
+                (m["content"] for m in reversed(messages) if m["role"] == "user"), ""
+            )
+            return self._emulator_reply(last_user), {"emulator": True}
+
+        url = f"{self.settings.ai_base_url.rstrip('/')}/chat/completions"
+        payload = {
+            "model": self.settings.ai_model,
+            "messages": messages,
+            "temperature": 0.4,
+            "max_tokens": 300,
+        }
+        headers = {"Authorization": f"Bearer {self.settings.ai_api_key}"}
+        async with httpx.AsyncClient(
+            timeout=self.settings.ai_timeout_seconds
+        ) as client:
+            resp = await client.post(url, json=payload, headers=headers)
+            resp.raise_for_status()
+            data = resp.json()
+        reply = data["choices"][0]["message"]["content"].strip()
+        return reply, data
+
+    def _emulator_reply(self, user_text: str) -> str:
+        """Эмулятор наставника: только наводящие вопросы, без ответа."""
+        lowered = user_text.lower()
+        if _is_answer_request(user_text):
+            return REFUSAL_ANSWER
+        if (
+            "не понимаю" in lowered
+            or "непонятно" in lowered
+            or "услови" in lowered
+        ):
+            return (
+                "Давай разберём условие по шагам: что известно? "
+                "Прочитай первое предложение и скажи, о чём оно."
+            )
+        if "как" in lowered or "считать" in lowered or "реши" in lowered:
+            return (
+                "Хороший вопрос! Подумай, это сложение или вычитание? "
+                "Какие числа нам даны в условии?"
+            )
+        if "подсказ" in lowered or "помог" in lowered:
+            return (
+                "Подсказка: найди в задаче числа и подумай, что с ними нужно сделать. "
+                "Это сложение, вычитание или умножение?"
+            )
+        return (
+            "Интересно! А что именно в задаче непонятно — условие или как считать? "
+            "Расскажи, и мы разберёмся вместе."
+        )
+
+    async def handle_message(
+        self, user: User, point: Point, text: str
+    ) -> TutorReply:
+        """Обрабатывает ручное сообщение ученика (лимит 10)."""
+        manual_count = await self._count_manual(user.id, point.id)
+        if manual_count >= self.settings.ai_manual_message_limit:
+            return TutorReply(
+                reply=LIMIT_REACHED_TEXT,
+                messages_left=0,
+                auto=False,
+            )
+
+        # Фильтры безопасности до отправки в модель
+        if _contains_profanity(text):
+            safe_reply = (
+                "Давай говорить по-доброму. Я рядом и помогу с задачей — "
+                "с какого шага начнём?"
+            )
+            await self._persist_chat(
+                user.id, point.id, "user", text,
+                is_auto=False, contains_answer=False, blocked=False,
+            )
+            await self._persist_chat(
+                user.id, point.id, "assistant", safe_reply,
+                is_auto=False, contains_answer=False, blocked=False,
+            )
+            remaining = self.settings.ai_manual_message_limit - manual_count - 1
+            return TutorReply(
+                reply=safe_reply, messages_left=max(0, remaining), auto=False
+            )
+
+        if _is_answer_request(text):
+            await self._persist_chat(
+                user.id, point.id, "user", text,
+                is_auto=False, contains_answer=False, blocked=False,
+            )
+            await self._persist_chat(
+                user.id, point.id, "assistant", REFUSAL_ANSWER,
+                is_auto=False, contains_answer=False, blocked=False,
+            )
+            remaining = self.settings.ai_manual_message_limit - manual_count - 1
+            return TutorReply(
+                reply=REFUSAL_ANSWER, messages_left=max(0, remaining), auto=False
+            )
+
+        if _is_offtopic(text, point.task_text):
+            await self._persist_chat(
+                user.id, point.id, "user", text,
+                is_auto=False, contains_answer=False, blocked=False,
+            )
+            await self._persist_chat(
+                user.id, point.id, "assistant", OFFTOPIC_RETURN,
+                is_auto=False, contains_answer=False, blocked=False,
+            )
+            remaining = self.settings.ai_manual_message_limit - manual_count - 1
+            return TutorReply(
+                reply=OFFTOPIC_RETURN, messages_left=max(0, remaining), auto=False
+            )
+
+        # Собираем историю для контекста
+        history = await self._history(user.id, point.id, limit=8)
+        messages: list[dict[str, str]] = [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {
+                "role": "system",
+                "content": (
+                    f"Точка: {point.title}. Задача: {point.task_text}. "
+                    "Правильный ответ НЕ называй. Веди ученика вопросами. "
+                    "Если в задаче есть лишние данные — помоги их отличить."
+                ),
+            },
+        ]
+        for m in history:
+            messages.append({"role": m.role, "content": m.content})
+        messages.append({"role": "user", "content": text})
+
+        await self._persist_chat(
+            user.id, point.id, "user", text,
+            is_auto=False, contains_answer=False, blocked=False,
+        )
+
+        started = time.perf_counter()
+        error: str | None = None
+        raw: dict[str, Any] = {}
+        contains_answer = False
+        blocked = False
+        try:
+            reply, raw = await self._call_provider(messages)
+        except Exception as exc:  # noqa: BLE001
+            error = f"{type(exc).__name__}: {exc}"
+            logger.warning("Ошибка ИИ-наставника: %s", error)
+            reply = "Наставник не может ответить прямо сейчас. Попробуйте позже."
+        latency_ms = int((time.perf_counter() - started) * 1000)
+
+        # Пост-фильтр: если модель всё же выдала число из ответа, заменим
+        if _leaks_answer(reply, point):
+            contains_answer = True
+            blocked = True
+            reply = REFUSAL_ANSWER
+
+        await self._persist_chat(
+            user.id, point.id, "assistant", reply,
+            is_auto=False, contains_answer=contains_answer, blocked=blocked,
+        )
+        await self._log_ai(
+            user.id,
+            point.id,
+            {"messages": messages},
+            {"reply": reply, "raw": raw},
+            latency_ms,
+            error,
+        )
+
+        remaining = self.settings.ai_manual_message_limit - manual_count - 1
+        return TutorReply(reply=reply, messages_left=max(0, remaining), auto=False)
+
+    async def auto_explain(
+        self, user: User, point: Point, failed_attempts: int
+    ) -> TutorReply:
+        """Автоматический разбор после 3 ошибок — не расходует лимит."""
+        prompt = (
+            f"Ученик ошибся {failed_attempts} раз в задаче: {point.task_text}. "
+            "Дай короткий разбор хода решения (3–5 шагов) БЕЗ числового ответа. "
+            "Обращайся по-доброму, подбадривай."
+        )
+        messages = [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {
+                "role": "system",
+                "content": (
+                    f"Точка: {point.title}. Задача: {point.task_text}. "
+                    "Ответ НЕ называй."
+                ),
+            },
+            {"role": "user", "content": prompt},
+        ]
+
+        started = time.perf_counter()
+        error: str | None = None
+        raw: dict[str, Any] = {}
+        contains_answer = False
+        blocked = False
+        try:
+            reply, raw = await self._call_provider(messages)
+        except Exception as exc:  # noqa: BLE001
+            error = f"{type(exc).__name__}: {exc}"
+            logger.warning("Ошибка авторазбора ИИ: %s", error)
+            reply = (
+                "Давай разберём задачу по шагам. Сначала прочитай условие и найди "
+                "все числа. Подумай, что с ними нужно сделать: сложить, вычесть "
+                "или умножить? Затем выполни действие по порядку."
+            )
+        latency_ms = int((time.perf_counter() - started) * 1000)
+
+        if _leaks_answer(reply, point):
+            contains_answer = True
+            blocked = True
+            reply = (
+                "Давай разберём задачу по шагам, без готового ответа. "
+                "Сначала выпиши числа из условия, потом реши, какое действие подходит."
+            )
+
+        await self._persist_chat(
+            user.id, point.id, "assistant", reply,
+            is_auto=True, contains_answer=contains_answer, blocked=blocked,
+        )
+        await self._log_ai(
+            user.id,
+            point.id,
+            {"messages": messages, "auto": True},
+            {"reply": reply, "raw": raw},
+            latency_ms,
+            error,
+        )
+        # Авто-сообщения не считаются в лимите
+        manual_count = await self._count_manual(user.id, point.id)
+        remaining = self.settings.ai_manual_message_limit - manual_count
+        return TutorReply(reply=reply, messages_left=max(0, remaining), auto=True)
+
+    async def _persist_chat(
+        self,
+        user_id: int,
+        point_id: int,
+        role: str,
+        content: str,
+        is_auto: bool,
+        contains_answer: bool = False,
+        blocked: bool = False,
+    ) -> None:
+        """Сохраняет сообщение в ChatMessage с пометками для истории 4.4."""
+        self.db.add(
+            ChatMessage(
+                user_id=user_id,
+                point_id=point_id,
+                role=role,
+                content=content,
+                is_auto=is_auto,
+                contains_answer=contains_answer,
+                blocked=blocked,
+            )
+        )
+        await self.db.commit()
+
+    async def _log_ai(
+        self,
+        user_id: int,
+        point_id: int,
+        request_payload: dict[str, Any],
+        response_payload: dict[str, Any],
+        latency_ms: int,
+        error: str | None,
+    ) -> None:
+        """Пишет AIRequestLog."""
+        self.db.add(
+            AIRequestLog(
+                user_id=user_id,
+                point_id=point_id,
+                request_payload=request_payload,
+                response_payload=response_payload,
+                latency_ms=latency_ms,
+                error=error,
+            )
+        )
+        await self.db.commit()
+
+===== FILE: backend/app/services/panorama.py =====
+"""Вспомогательный сервис панорам (контракт для фронтенда)."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from app.config import get_settings
+
+
+@dataclass
+class PanoramaConfig:
+    """Данные для инициализации плеера панорам на клиенте."""
+
+    api_key: str
+    lat: float
+    lon: float
+    heading: float
+    pitch: float
+
+
+def build_panorama_config(lat: float, lon: float, heading: float, pitch: float) -> PanoramaConfig:
+    """Собирает конфиг панорамы, ключ берёт из окружения."""
+    settings = get_settings()
+    return PanoramaConfig(
+        api_key=settings.yandex_maps_api_key,
+        lat=lat,
+        lon=lon,
+        heading=heading,
+        pitch=pitch,
+    )
+
+===== FILE: backend/pytest.ini =====
+[pytest]
+asyncio_mode = auto
+testpaths = tests
+
+===== FILE: backend/requirements.txt =====
+fastapi==0.115.6
+uvicorn[standard]==0.34.0
+sqlalchemy[asyncio]==2.0.36
+aiosqlite==0.20.0
+pydantic==2.10.4
+pydantic-settings==2.7.0
+httpx==0.28.1
+python-dotenv==1.0.1
+pytest==8.3.4
+pytest-asyncio==0.25.0
+httpx==0.28.1
+
+===== FILE: backend/tests/__init__.py =====
+"""Пакет тестов."""
+
+===== FILE: backend/tests/conftest.py =====
+"""Фикстуры pytest для API-тестов."""
+from __future__ import annotations
+
+import asyncio
+from collections.abc import AsyncIterator
+
+import pytest
+import pytest_asyncio
+from httpx import ASGITransport, AsyncClient
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+
+from app.database import Base, get_db
+from app.main import app
+from app.seed import seed_points
+
+
+@pytest_asyncio.fixture()
+async def client(tmp_path) -> AsyncIterator[AsyncClient]:
+    """Клиент с изолированной SQLite-базой."""
+    db_path = tmp_path / "test.db"
+    engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}")
+    Session = async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)
+
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    async with Session() as s:
+        await seed_points(s)
+
+    async def override_get_db() -> AsyncIterator[AsyncSession]:
+        async with Session() as s:
+            yield s
+
+    app.dependency_overrides[get_db] = override_get_db
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as ac:
+        yield ac
+    app.dependency_overrides.clear()
+    await engine.dispose()
+
+===== FILE: backend/tests/test_api.py =====
+"""Ключевые API-сценарии."""
+from __future__ import annotations
+
+import pytest
+from httpx import AsyncClient
+
+
+@pytest.mark.asyncio
+async def test_create_session(client: AsyncClient) -> None:
+    r = await client.post("/api/session")
+    assert r.status_code == 200
+    data = r.json()
+    assert len(data["session_code"]) == 8
+    assert data["current_point"] == 1
+    assert data["is_completed"] is False
+
+
+@pytest.mark.asyncio
+async def test_points_list_no_answers(client: AsyncClient) -> None:
+    await client.post("/api/session")
+    r = await client.get("/api/points")
+    assert r.status_code == 200
+    data = r.json()
+    assert len(data["points"]) == 8
+    for p in data["points"]:
+        assert "correct_answer" not in p
+
+
+@pytest.mark.asyncio
+async def test_correct_answer(client: AsyncClient) -> None:
+    await client.post("/api/session")
+    r = await client.post("/api/points/1/answer", json={"answer": 30})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["correct"] is True
+    assert body["status"] == "solved"
+
+
+@pytest.mark.asyncio
+async def test_wrong_answers_and_solution(client: AsyncClient) -> None:
+    await client.post("/api/session")
+    for _ in range(3):
+        r = await client.post("/api/points/1/answer", json={"answer": 999})
+        assert r.status_code == 200
+    r = await client.post("/api/points/1/solution")
+    assert r.status_code == 200
+    data = r.json()
+    assert len(data["steps"]) >= 3
+    assert data["correct_answer"] == 30
+    assert data["status"] == "solved_with_help"
+
+
+@pytest.mark.asyncio
+async def test_chat_limit(client: AsyncClient) -> None:
+    await client.post("/api/session")
+    for i in range(11):
+        r = await client.post(
+            "/api/ai/chat", json={"point_order": 1, "message": f"Что делать шаг {i}?"}
+        )
+        assert r.status_code == 200
+        body = r.json()
+        if i < 10:
+            assert body["messages_left"] >= 0
+        else:
+            assert body["messages_left"] == 0
+            assert "с новыми силами" in body["reply"]
+
+
+@pytest.mark.asyncio
+async def test_reset_progress(client: AsyncClient) -> None:
+    await client.post("/api/session")
+    await client.post("/api/points/1/answer", json={"answer": 30})
+    r = await client.post("/api/progress/reset", json={"confirm": True})
+    assert r.status_code == 200
+    assert r.json()["current_point"] == 1
+
+
+@pytest.mark.asyncio
+async def test_results_foreign_session_forbidden(client: AsyncClient) -> None:
+    await client.post("/api/session")
+    r = await client.get("/api/results?session_code=BADCODE1")
+    assert r.status_code == 403
+    assert "только на устройстве ученика" in r.json()["detail"]
+
+
+@pytest.mark.asyncio
+async def test_locked_future_point(client: AsyncClient) -> None:
+    await client.post("/api/session")
+    r = await client.get("/api/points/5")
+    assert r.status_code == 403
+    assert "Сначала пройди предыдущие остановки" in r.json()["detail"]
+
+===== FILE: cookies.txt =====
+# Netscape HTTP Cookie File
+# https://curl.se/docs/http-cookies.html
+# This file was generated by libcurl! Edit at your own risk.
+
+localhost	FALSE	/	FALSE	1799763472	mw_session	PVI85KOZ
+
+
+===== FILE: docker-compose.yml =====
+services:
+  app:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    ports:
+      - "8000:8000"
+    env_file:
+      - .env
+    environment:
+      - PYTHONPATH=/app
+    restart: unless-stopped
+
+===== FILE: frontend/css/styles.css =====
+/* Базовые стили: mobile-first, контраст AA, доступность */
+:root {
+  --color-primary: #0b4f6c;
+  --color-primary-dark: #083a50;
+  --color-accent: #f2a541;
+  --color-bg: #f7f9fb;
+  --color-surface: #ffffff;
+  --color-text: #10222e;
+  --color-muted: #4d6270;
+  --color-success: #1b7f5a;
+  --color-danger: #b3261e;
+  --color-locked: #b9c4cc;
+  --radius: 12px;
+  --shadow: 0 2px 8px rgba(0, 0, 0, 0.08);
+  --font: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+}
+
+* { box-sizing: border-box; }
+
+html, body { margin: 0; padding: 0; }
+
+body {
+  font-family: var(--font);
+  background: var(--color-bg);
+  color: var(--color-text);
+  line-height: 1.5;
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+}
+
+.skip-link {
+  position: absolute; left: -9999px;
+}
+.skip-link:focus {
+  left: 8px; top: 8px; background: var(--color-accent);
+  padding: 8px 12px; z-index: 100; border-radius: 6px;
+}
+
+.app-header {
+  background: var(--color-primary);
+  color: white;
+  padding: 12px 16px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.app-title { font-size: 1.1rem; margin: 0; }
+.header-actions { display: flex; gap: 8px; }
+
+.app-main {
+  flex: 1;
+  width: 100%;
+  max-width: 960px;
+  margin: 0 auto;
+  padding: 16px;
+}
+
+.screen { animation: fade .25s ease-in; }
+.hidden { display: none !important; }
+@keyframes fade { from { opacity: 0; } to { opacity: 1; } }
+
+h2 { margin-top: 0; }
+h3 { margin-top: 0; }
+
+.card {
+  background: var(--color-surface);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+  padding: 16px;
+  margin-bottom: 16px;
+}
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 10px 16px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: var(--color-primary);
+  color: white;
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background .15s, transform .05s;
+}
+.btn:hover { background: var(--color-primary-dark); }
+.btn:active { transform: translateY(1px); }
+.btn:focus-visible {
+  outline: 3px solid var(--color-accent);
+  outline-offset: 2px;
+}
+.btn[disabled] { background: var(--color-locked); cursor: not-allowed; }
+.btn-ghost {
+  background: transparent;
+  color: inherit;
+  border-color: currentColor;
+}
+.btn-secondary { background: var(--color-muted); }
+.btn-success { background: var(--color-success); }
+.btn-danger { background: var(--color-danger); }
+
+.input {
+  width: 100%;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid #cbd5db;
+  font: inherit;
+  background: white;
+}
+.input:focus-visible {
+  outline: 3px solid var(--color-accent);
+  outline-offset: 1px;
+}
+
+.choice-list { list-style: none; padding: 0; margin: 0; display: grid; gap: 8px; }
+.choice-list label {
+  display: block; padding: 10px 12px; border: 1px solid #cbd5db;
+  border-radius: 8px; cursor: pointer;
+}
+.choice-list input:focus-visible + span { outline: 3px solid var(--color-accent); }
+
+.map-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 12px;
+}
+.map-point {
+  background: white;
+  border-radius: var(--radius);
+  padding: 12px;
+  box-shadow: var(--shadow);
+  border-left: 6px solid var(--color-locked);
+  cursor: pointer;
+}
+.map-point[data-status="solved"],
+.map-point[data-status="solved_with_help"] { border-left-color: var(--color-success); }
+.map-point[data-status="available"] {
+  border-left-color: #1f7ae0;
+  animation: pulse 1.6s infinite;
+}
+.map-point[data-status="locked"] { opacity: .65; cursor: not-allowed; }
+
+@keyframes pulse {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(31, 122, 224, 0.5); }
+  50% { box-shadow: 0 0 0 12px rgba(31, 122, 224, 0); }
+}
+
+.panorama-wrap {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 16/9;
+  background: #c9d6df;
+  border-radius: var(--radius);
+  overflow: hidden;
+}
+#panorama-container { position: absolute; inset: 0; }
+.panorama-loading {
+  position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+  color: #fff; background: rgba(16, 34, 46, .45); font-weight: 600;
+}
+.panorama-controls {
+  display: flex; gap: 8px; margin-top: 8px; flex-wrap: wrap;
+}
+.text-mode {
+  background: #eef4f8;
+  border-left: 4px solid var(--color-primary);
+  padding: 12px;
+  border-radius: 8px;
+}
+
+.chat-window {
+  position: fixed; right: 16px; bottom: 16px;
+  width: min(360px, calc(100vw - 32px));
+  max-height: min(70vh, 540px);
+  background: white;
+  border-radius: var(--radius);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, .2);
+  display: flex; flex-direction: column;
+  z-index: 50;
+}
+.chat-window.hidden { display: none; }
+.chat-header {
+  display: flex; justify-content: space-between; align-items: center;
+  padding: 12px; border-bottom: 1px solid #e5eaee;
+}
+.chat-messages { flex: 1; overflow-y: auto; padding: 12px; display: grid; gap: 8px; }
+.chat-msg { padding: 8px 12px; border-radius: 10px; max-width: 90%; }
+.chat-msg.user { align-self: flex-end; background: #e6f0f7; }
+.chat-msg.assistant { align-self: flex-start; background: #f4f6f8; }
+.chat-msg.auto { border: 1px dashed var(--color-accent); }
+.quick-buttons { display: flex; flex-wrap: wrap; gap: 6px; padding: 8px 12px 0; }
+.chat-input-row { display: flex; gap: 8px; padding: 12px; }
+
+.attempts { font-weight: 600; color: var(--color-muted); }
+.error-text { color: var(--color-danger); font-weight: 600; }
+.success-text { color: var(--color-success); font-weight: 600; }
+
+.toast {
+  position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%);
+  background: var(--color-primary-dark); color: white; padding: 10px 16px;
+  border-radius: 8px; z-index: 100; max-width: 90vw;
+}
+
+.results-table { width: 100%; border-collapse: collapse; }
+.results-table th, .results-table td {
+  text-align: left; padding: 8px; border-bottom: 1px solid #e5eaee;
+  font-size: .95rem;
+}
+
+.copy-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.code-badge {
+  font-family: ui-monospace, monospace; font-size: 1.1rem;
+  background: #eef4f8; padding: 6px 10px; border-radius: 6px;
+  letter-spacing: 2px;
+}
+
+.app-footer { text-align: center; color: var(--color-muted); padding: 12px; }
+
+@media (min-width: 768px) {
+  .map-grid { grid-template-columns: repeat(2, 1fr); }
+  .app-main { padding: 24px; }
+  .app-title { font-size: 1.35rem; }
+}
+@media (min-width: 1024px) {
+  .map-grid { grid-template-columns: repeat(4, 1fr); }
+}
+
+===== FILE: frontend/index.html =====
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#0b4f6c" />
+  <meta name="yandex-maps-key" content="2ff61262-e912-48c5-b5a5-cfbc41ba273e" />
+  <title>Математическая прогулка по Саратову</title>
+  <link rel="stylesheet" href="/css/styles.css" />
+</head>
+<body>
+  <a class="skip-link" href="#main">Перейти к основному содержимому</a>
+
+  <div id="service-banner" class="service-banner hidden" role="alert">
+    Сервис подсказок временно недоступен, но ты можешь решать задачи сам.
+  </div>
+
+  <header class="app-header">
+    <h1 class="app-title">Математическая прогулка по Саратову</h1>
+    <div class="header-actions">
+      <button id="sound-toggle" class="btn btn-ghost" aria-pressed="false" aria-label="Включить звук">
+        🔊 Звук: выкл.
+      </button>
+      <button id="teacher-link" class="btn btn-ghost" aria-label="Перейти на экран учителя">
+        Я учитель
+      </button>
+    </div>
+  </header>
+
+  <main id="main" class="app-main">
+    <section id="screen-welcome" class="screen" aria-labelledby="welcome-title"></section>
+    <section id="screen-join" class="screen hidden" aria-labelledby="join-title"></section>
+    <section id="screen-map" class="screen hidden" aria-labelledby="map-title"></section>
+    <section id="screen-point" class="screen hidden" aria-labelledby="point-title"></section>
+    <section id="screen-results" class="screen hidden" aria-labelledby="results-title"></section>
+    <section id="screen-restore" class="screen hidden" aria-labelledby="restore-title"></section>
+    <section id="screen-teacher" class="screen hidden" aria-labelledby="teacher-title"></section>
+    <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+  </main>
+
+  <footer class="app-footer">
+    <small>Образовательная экскурсия · 10 точек · 2–4 класс</small>
+  </footer>
+
+  <script type="module" src="/js/app.js"></script>
+</body>
+</html>
+
+===== FILE: frontend/js/api.js =====
+/**
+ * Обёртка fetch с обработкой сетевых ошибок и повтором.
+ * @module api
+ */
+
+const BASE = "";
+
+/**
+ * @param {string} url
+ * @param {RequestInit} [options]
+ * @returns {Promise<any>}
+ */
+async function request(url, options = {}) {
+  const res = await fetch(BASE + url, {
+    credentials: "same-origin",
+    headers: { "Content-Type": "application/json", ...(options.headers || {}) },
+    ...options,
+  });
+  if (!res.ok) {
+    let detail = `Ошибка ${res.status}`;
+    try {
+      const data = await res.json();
+      detail = data.detail || detail;
+    } catch {
+      /* ignore */
+    }
+    const err = new Error(detail);
+    err.status = res.status;
+    throw err;
+  }
+  if (res.status === 204) return null;
+  return res.json();
+}
+
+// ---------------------------------------------------------------------------
+// Сессия и точки
+// ---------------------------------------------------------------------------
+
+/** Создать/получить сессию. */
+export const createSession = () => request("/api/session", { method: "POST" });
+
+/** Восстановить сессию по коду. */
+export const restoreSession = (sessionCode) =>
+  request("/api/session/restore", {
+    method: "POST",
+    body: JSON.stringify({ session_code: sessionCode }),
+  });
+
+/** Список точек. */
+export const getPoints = () => request("/api/points");
+
+/** Детали точки. */
+export const getPoint = (order) => request(`/api/points/${order}`);
+
+/** Отправка ответа. */
+export const submitAnswer = (order, answer) =>
+  request(`/api/points/${order}/answer`, {
+    method: "POST",
+    body: JSON.stringify({ answer }),
+  });
+
+/** Пошаговое решение. */
+export const getSolution = (order) =>
+  request(`/api/points/${order}/solution`, { method: "POST" });
+
+/** Сброс прогресса. */
+export const resetProgress = () =>
+  request("/api/progress/reset", {
+    method: "POST",
+    body: JSON.stringify({ confirm: true }),
+  });
+
+// ---------------------------------------------------------------------------
+// ИИ-наставник
+// ---------------------------------------------------------------------------
+
+/** История чата. */
+export const getChatHistory = (order) => request(`/api/ai/history/${order}`);
+
+/** Отправка сообщения ИИ. */
+export const sendChat = (order, message) =>
+  request("/api/ai/chat", {
+    method: "POST",
+    body: JSON.stringify({ point_order: order, message }),
+  });
+
+// ---------------------------------------------------------------------------
+// Результаты и health
+// ---------------------------------------------------------------------------
+
+/** Результаты. */
+export const getResults = () => request("/api/results");
+
+/** Health. */
+export const health = () => request("/api/health");
+
+// ---------------------------------------------------------------------------
+// Вход по приглашению (истории 6.14, 6.15)
+// ---------------------------------------------------------------------------
+
+/** Свободные номера по токену приглашения. */
+export const getFreeNumbersByToken = (token) =>
+  request(`/api/join/${token}/free-numbers`);
+
+/** Свободные номера по коду приглашения. */
+export const getFreeNumbersByCode = (code) =>
+  request(`/api/join/by-code/${encodeURIComponent(code)}/free-numbers`);
+
+/** Присоединиться по токену. */
+export const joinByToken = (token, journalNumber) =>
+  request(`/api/join/${token}`, {
+    method: "POST",
+    body: JSON.stringify({ journal_number: journalNumber }),
+  });
+
+/** Присоединиться по коду. */
+export const joinByCode = (code, journalNumber) =>
+  request("/api/join/by-code", {
+    method: "POST",
+    body: JSON.stringify({ code, journal_number: journalNumber }),
+  });
+
+// ---------------------------------------------------------------------------
+// Учитель (Эпик 6)
+// ---------------------------------------------------------------------------
+
+/** Создать приглашение. */
+export const createInvitation = ({ name, teacher_code }) =>
+  request("/api/teacher/create", {
+    method: "POST",
+    body: JSON.stringify({ name, teacher_code: teacher_code || null }),
+  });
+
+/** Вернуть учителя к приглашениям по коду. */
+export const restoreTeacher = (teacherCode) =>
+  request("/api/teacher/restore", {
+    method: "POST",
+    body: JSON.stringify({ teacher_code: teacherCode }),
+  });
+
+/** Детали приглашения (список учеников). */
+export const getInvitationDetail = (token) =>
+  request(`/api/teacher/invitation/${token}`);
+
+/** Свободные номера для UI учителя. */
+export const getTeacherFreeNumbers = (token) =>
+  request(`/api/teacher/invitation/${token}/free-numbers`);
+
+/** Освободить номер ученика по user_id. */
+export const releaseNumber = (token, userId) =>
+  request(`/api/teacher/invitation/${token}/release/${userId}`, {
+    method: "POST",
+    body: JSON.stringify({ confirm: true }),
+  });
+
+/** Добавить ученика по коду сессии. */
+export const addStudent = (token, { session_code, journal_number }) =>
+  request(`/api/teacher/invitation/${token}/add`, {
+    method: "POST",
+    body: JSON.stringify({ session_code, journal_number }),
+  });
+
+/** Закрыть приглашение. */
+export const closeInvitation = (token) =>
+  request(`/api/teacher/invitation/${token}/close`, {
+    method: "POST",
+    body: JSON.stringify({ confirm: true }),
+  });
+
+/** Удалить приглашение. */
+export const deleteInvitation = (token) =>
+  request(`/api/teacher/invitation/${token}/delete`, {
+    method: "POST",
+    body: JSON.stringify({ confirm: true }),
+  });

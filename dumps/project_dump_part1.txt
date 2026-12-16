@@ -1,0 +1,997 @@
+
+
+===== FILE: .env.example =====
+# Приложение
+APP_NAME=Математическая прогулка по Саратову
+DATABASE_URL=sqlite+aiosqlite:///./math_walk.db
+SESSION_LIFETIME_DAYS=30
+COOKIE_NAME=mw_session
+COOKIE_SECURE=false
+CORS_ORIGINS=http://localhost:8000,http://127.0.0.1:8000
+
+# ИИ-наставник (OpenAI-совместимый)
+AI_API_KEY=
+AI_BASE_URL=https://api.openai.com/v1
+AI_MODEL=gpt-4o-mini
+AI_TIMEOUT_SECONDS=20
+AI_MANUAL_MESSAGE_LIMIT=10
+AI_HISTORY_UI_LIMIT=10
+
+# Яндекс.Карты (для фронтенда). Если пусто — сразу текстовый режим.
+YANDEX_MAPS_API_KEY=
+
+===== FILE: backend/app/__init__.py =====
+"""Пакет приложения «Математическая прогулка по Саратову»."""
+
+===== FILE: backend/app/config.py =====
+"""Конфигурация приложения: чтение .env через pydantic-settings."""
+from functools import lru_cache
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    """Настройки приложения."""
+
+    model_config = SettingsConfigDict(
+        env_file=".env", env_file_encoding="utf-8", extra="ignore"
+    )
+
+    app_name: str = "Математическая прогулка по Саратову"
+    database_url: str = "sqlite+aiosqlite:///./math_walk.db"
+    session_lifetime_days: int = 30
+    cookie_name: str = "mw_session"
+    cookie_secure: bool = False
+    cors_origins: str = "http://localhost:8000,http://127.0.0.1:8000"
+
+    # ИИ-наставник (OpenAI-совместимый интерфейс)
+    ai_api_key: str = ""
+    ai_base_url: str = "https://api.openai.com/v1"
+    ai_model: str = "gpt-4o-mini"
+    ai_timeout_seconds: float = 20.0
+    ai_manual_message_limit: int = 10
+    ai_history_ui_limit: int = 10
+
+    # Яндекс.Карты (для фронтенда; на бэк отдаём ключ через /api/health)
+    yandex_maps_api_key: str = ""
+
+    @property
+    def cors_origin_list(self) -> list[str]:
+        """Список разрешённых origin'ов."""
+        return [o.strip() for o in self.cors_origins.split(",") if o.strip()]
+
+    @property
+    def ai_enabled(self) -> bool:
+        """Включён ли реальный провайдер ИИ."""
+        return bool(self.ai_api_key)
+
+
+@lru_cache
+def get_settings() -> Settings:
+    """Кэшированный синглтон настроек."""
+    return Settings()
+
+===== FILE: backend/app/database.py =====
+"""Асинхронный движок SQLAlchemy и фабрика сессий."""
+from collections.abc import AsyncIterator
+
+from sqlalchemy.ext.asyncio import (
+    AsyncEngine,
+    AsyncSession,
+    async_sessionmaker,
+    create_async_engine,
+)
+from sqlalchemy.orm import DeclarativeBase
+
+from app.config import get_settings
+
+
+class Base(DeclarativeBase):
+    """Базовый класс моделей."""
+
+
+_settings = get_settings()
+engine: AsyncEngine = create_async_engine(_settings.database_url, echo=False)
+SessionLocal = async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)
+
+
+async def get_db() -> AsyncIterator[AsyncSession]:
+    """Dependency-провайдер асинхронной сессии БД."""
+    async with SessionLocal() as session:
+        yield session
+
+
+async def init_db() -> None:
+    """Создаёт таблицы (для прототипа; в проде — Alembic).
+
+    Импорт ``app.models`` регистрирует все модели, включая ``SystemSettings``,
+    в ``Base.metadata``, поэтому ``create_all`` создаст и её.
+    """
+    from app import models  # noqa: F401
+
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+
+===== FILE: backend/app/dependencies.py =====
+"""Общие зависимости FastAPI."""
+from __future__ import annotations
+
+from fastapi import Depends, HTTPException, Request, status
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.config import get_settings
+from app.database import get_db
+from app.models import User
+
+
+async def get_current_user(
+    request: Request, db: AsyncSession = Depends(get_db)
+) -> User:
+    """Достаёт пользователя по cookie; 401, если сессии нет."""
+    settings = get_settings()
+    code = request.cookies.get(settings.cookie_name)
+    if not code:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Сессия не найдена. Начните экскурсию заново.",
+        )
+    result = await db.execute(select(User).where(User.session_code == code))
+    user = result.scalar_one_or_none()
+    if user is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Сессия не найдена. Начните экскурсию заново.",
+        )
+    return user
+
+===== FILE: backend/app/main.py =====
+"""Точка входа FastAPI: CORS, статика, роутеры, сидирование."""
+from __future__ import annotations
+
+import logging
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+from fastapi import Depends, FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.config import get_settings
+from app.database import SessionLocal, get_db, init_db
+from app.models import SystemSettings
+from app.routers import ai, join, points, progress, results, session, tasks, teacher
+from app.schemas import HealthOut
+from app.seed import seed_all
+
+logging.basicConfig(
+    level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
+)
+logger = logging.getLogger(__name__)
+
+BASE_DIR = Path(__file__).resolve().parent
+FRONTEND_DIR = BASE_DIR.parent.parent / "frontend"
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Инициализация БД и сидирование при старте."""
+    await init_db()
+    async with SessionLocal() as db:  # type: AsyncSession
+        await seed_all(db)
+    logger.info("Приложение готово.")
+    yield
+
+
+settings = get_settings()
+app = FastAPI(title=settings.app_name, lifespan=lifespan)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=settings.cors_origin_list,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+app.include_router(session.router)
+app.include_router(join.router)
+app.include_router(points.router)
+app.include_router(tasks.router)
+app.include_router(progress.router)
+app.include_router(ai.router)
+app.include_router(results.router)
+app.include_router(teacher.router)
+
+
+@app.get("/api/health", response_model=HealthOut)
+async def health(db: AsyncSession = Depends(get_db)) -> HealthOut:
+    """Проверка работоспособности и статуса сервиса подсказок."""
+    settings_row = await db.get(SystemSettings, 1)
+    is_active = bool(settings_row and settings_row.is_active)
+    return HealthOut(
+        status="ok",
+        ai_enabled=settings.ai_enabled,
+        yandex_maps_enabled=bool(settings.yandex_maps_api_key),
+        is_active=is_active,
+    )
+
+
+# Раздача фронтенда
+if FRONTEND_DIR.exists():
+    app.mount("/css", StaticFiles(directory=FRONTEND_DIR / "css"), name="css")
+    app.mount("/js", StaticFiles(directory=FRONTEND_DIR / "js"), name="js")
+    app.mount("/assets", StaticFiles(directory=FRONTEND_DIR / "assets"), name="assets")
+
+    # Главная страница
+    @app.get("/")
+    async def index() -> FileResponse:
+        return FileResponse(FRONTEND_DIR / "index.html")
+
+    # Ловушка для SPA: любые другие GET-запросы (например /join/... или /teacher)
+    # отдают index.html, чтобы роутингом занимался JavaScript
+    @app.get("/{full_path:path}")
+    async def catch_all(full_path: str) -> FileResponse:
+        # Если запрос начинается с api/ и не был пойман выше — это 404 API
+        if full_path.startswith("api/"):
+            raise HTTPException(status_code=404, detail="API route not found")
+        return FileResponse(FRONTEND_DIR / "index.html")
+else:
+    logger.warning("Каталог frontend не найден: %s", FRONTEND_DIR)
+
+===== FILE: backend/app/models.py =====
+"""SQLAlchemy-модели данных."""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from typing import Any
+
+from sqlalchemy import (
+    JSON,
+    Boolean,
+    DateTime,
+    ForeignKey,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+)
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+
+from app.database import Base
+
+
+def utcnow() -> datetime:
+    """Текущее UTC-время (timezone-aware)."""
+    return datetime.now(timezone.utc)
+
+
+class Teacher(Base):
+    """Учитель (история 6.7).
+
+    Учитель не регистрируется: при создании приглашения он получает
+    ``teacher_code`` (10 символов), по которому может вернуться к своим
+    приглашениям с любого устройства (история 6.8).
+    """
+
+    __tablename__ = "teachers"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    teacher_code: Mapped[str] = mapped_column(String(10), unique=True, index=True)
+    name: Mapped[str] = mapped_column(String(50))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+    invitations: Mapped[list[Invitation]] = relationship(
+        back_populates="teacher", cascade="all, delete-orphan"
+    )
+
+
+class Invitation(Base):
+    """Приглашение учителя (история 6.7).
+
+    Ученик может присоединиться двумя способами:
+    - по ссылке ``/join/{token}`` (токен 12 символов);
+    - по коду ``code`` (6 символов), который учитель диктует в классе.
+
+    Приглашение можно закрыть (``is_active=False``) — новые ученики
+    не смогут присоединиться, старые результаты останутся (история 6.12).
+    Удаление приглашения — отдельное действие (история 6.13).
+    """
+
+    __tablename__ = "invitations"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    teacher_id: Mapped[int] = mapped_column(ForeignKey("teachers.id", ondelete="CASCADE"))
+    token: Mapped[str] = mapped_column(String(16), unique=True, index=True)
+    code: Mapped[str] = mapped_column(String(6), unique=True, index=True)
+    name: Mapped[str] = mapped_column(String(50))
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    teacher: Mapped[Teacher] = relationship(back_populates="invitations")
+    users: Mapped[list[User]] = relationship(back_populates="invitation")
+
+
+class User(Base):
+    """Сессия ученика.
+
+    Ученик не вводит имя и фамилию: вместо этого используется
+    ``journal_number`` — номер в журнале, который раздаёт учитель
+    (или ученик выбирает сам из списка свободных). Это снижает
+    чувствительность персональных данных (история 6.3).
+
+    ``session_code`` (8 символов) выдаётся сразу при первом входе
+    и позволяет вернуться к экскурсии на другом устройстве
+    (история 1.5 / 6.4).
+    """
+
+    __tablename__ = "users"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    session_code: Mapped[str] = mapped_column(String(8), unique=True, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    last_seen_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow
+    )
+    current_point: Mapped[int] = mapped_column(Integer, default=1)
+    is_completed: Mapped[bool] = mapped_column(Boolean, default=False)
+
+    # Привязка к приглашению учителя (может отсутствовать)
+    invitation_id: Mapped[int | None] = mapped_column(
+        ForeignKey("invitations.id", ondelete="SET NULL"), nullable=True
+    )
+    journal_number: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
+    # Вариант Г: учитель освободил номер — ученик должен увидеть уведомление
+    journal_released_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    journal_released_by: Mapped[int | None] = mapped_column(
+        ForeignKey("teachers.id", ondelete="SET NULL"), nullable=True
+    )
+    # Учитель добавил ученика в группу по коду сессии — ученик должен увидеть уведомление
+    added_by_teacher_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
+    progress: Mapped[list[Progress]] = relationship(
+        back_populates="user", cascade="all, delete-orphan"
+    )
+    messages: Mapped[list[ChatMessage]] = relationship(
+        back_populates="user", cascade="all, delete-orphan"
+    )
+    invitation: Mapped[Invitation | None] = relationship(back_populates="users")
+
+
+class Point(Base):
+    """Точка маршрута (сидируется из JSON).
+
+    В MVP 10 точек. У каждой точки есть:
+    - ``story_text`` — краеведческая справка (показывается после верного ответа);
+    - ``fact_text`` — интересный факт (показывается после верного ответа, отдельно от справки);
+    - ``text_description`` — текстовое описание для режима без панорамы;
+    - ``task_text`` — текст задачи (показывается до верного ответа).
+
+    Порядок «задача → панорама → справка → факт» реализуется на фронтенде:
+    ``story_text`` и ``fact_text`` скрываются, пока ``status`` не станет
+    ``solved`` или ``solved_with_help`` (истории 2.1, 2.2).
+    """
+
+    __tablename__ = "points"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    order: Mapped[int] = mapped_column(Integer, unique=True, index=True)
+    title: Mapped[str] = mapped_column(String(200))
+
+    # Контент
+    story_text: Mapped[str] = mapped_column(Text)
+    fact_text: Mapped[str] = mapped_column(Text, default="")
+    text_description: Mapped[str] = mapped_column(Text)
+
+    # Панорама
+    lat: Mapped[float] = mapped_column()
+    lon: Mapped[float] = mapped_column()
+    initial_heading: Mapped[float] = mapped_column(default=0.0)
+    initial_pitch: Mapped[float] = mapped_column(default=0.0)
+
+    # Задача
+    task_text: Mapped[str] = mapped_column(Text)
+    # В MVP используется только "numeric"; "choice" оставлен как задел
+    task_type: Mapped[str] = mapped_column(String(16), default="numeric")
+    correct_answer: Mapped[Any] = mapped_column(JSON)
+    answer_options: Mapped[list[Any]] = mapped_column(JSON, default=list)
+    # Шаги пошагового решения (3–5 шагов) для истории 3.2
+    hints: Mapped[list[str]] = mapped_column(JSON, default=list)
+
+
+class Progress(Base):
+    """Прогресс ученика по конкретной точке.
+
+    Статусы:
+    - ``locked`` — точка ещё не открыта;
+    - ``available`` — текущая точка, задача доступна;
+    - ``solved`` — решена самостоятельно;
+    - ``solved_with_help`` — решена с помощью пошагового решения.
+    """
+
+    __tablename__ = "progress"
+    __table_args__ = (UniqueConstraint("user_id", "point_id", name="uq_user_point"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
+    point_id: Mapped[int] = mapped_column(ForeignKey("points.id", ondelete="CASCADE"))
+    status: Mapped[str] = mapped_column(String(20), default="locked")
+    attempts_count: Mapped[int] = mapped_column(Integer, default=0)
+    hints_used: Mapped[bool] = mapped_column(Boolean, default=False)
+    manual_solved: Mapped[bool] = mapped_column(Boolean, default=False)
+    auto_tutor_triggered: Mapped[bool] = mapped_column(Boolean, default=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow
+    )
+
+    user: Mapped[User] = relationship(back_populates="progress")
+
+
+class ChatMessage(Base):
+    """Лог диалога с ИИ-наставником (история 4.4).
+
+    Пометки:
+    - ``contains_answer`` — ответ содержал правильный числовой ответ
+      (по результату пост-фильтра);
+    - ``blocked`` — ответ был заблокирован пост-фильтром и заменён
+      на безопасный.
+    """
+
+    __tablename__ = "chat_messages"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
+    point_id: Mapped[int] = mapped_column(ForeignKey("points.id", ondelete="CASCADE"))
+    role: Mapped[str] = mapped_column(String(16))  # user | assistant | system
+    content: Mapped[str] = mapped_column(Text)
+    is_auto: Mapped[bool] = mapped_column(Boolean, default=False)
+    contains_answer: Mapped[bool] = mapped_column(Boolean, default=False)
+    blocked: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+    user: Mapped[User] = relationship(back_populates="messages")
+
+
+class AIRequestLog(Base):
+    """Технический лог обращений к ИИ (история 4.4)."""
+
+    __tablename__ = "ai_request_log"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
+    point_id: Mapped[int] = mapped_column(ForeignKey("points.id", ondelete="CASCADE"))
+    request_payload: Mapped[dict[str, Any]] = mapped_column(JSON)
+    response_payload: Mapped[dict[str, Any]] = mapped_column(JSON)
+    latency_ms: Mapped[int] = mapped_column(Integer, default=0)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class SystemSettings(Base):
+    """Глобальные настройки приложения (история 4.5, 4.7).
+
+    Одна запись с ``id=1``. Сидируется при старте с ``is_active=False``,
+    чтобы ученик сразу увидел баннер «Сервис подсказок недоступен»,
+    пока администратор не настроит API ИИ.
+
+    Поля вводной сказки (история 1.1):
+    - ``intro_audio_url`` — путь к аудиофайлу (пока заглушка);
+    - ``intro_photos`` — JSON-массив URL фотографий старого Саратова;
+    - ``intro_text`` — текст сказки для субтитров.
+    """
+
+    __tablename__ = "system_settings"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)
+
+    # Настройки ИИ
+    llm_api_url: Mapped[str] = mapped_column(String(200), default="")
+    llm_api_key: Mapped[str] = mapped_column(String(200), default="")
+    model_id: Mapped[str] = mapped_column(String(100), default="")
+    is_active: Mapped[bool] = mapped_column(Boolean, default=False)
+
+    # Вводная сказка
+    intro_audio_url: Mapped[str] = mapped_column(String(300), default="")
+    intro_photos: Mapped[list[str]] = mapped_column(JSON, default=list)
+    intro_text: Mapped[str] = mapped_column(Text, default="")
+
+===== FILE: backend/app/routers/__init__.py =====
+"""HTTP-роутеры."""
+
+===== FILE: backend/app/routers/ai.py =====
+"""Чат с ИИ-наставником."""
+from __future__ import annotations
+
+import logging
+
+from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.database import get_db
+from app.dependencies import get_current_user
+from app.models import ChatMessage, Point, User
+from app.schemas import ChatIn, ChatMessageOut, ChatOut
+from app.services.ai_tutor import AITutorService
+
+logger = logging.getLogger(__name__)
+router = APIRouter(prefix="/api/ai", tags=["ai"])
+
+
+@router.get("/history/{order}", response_model=list[ChatMessageOut])
+async def get_history(
+    order: int,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> list[ChatMessageOut]:
+    """Последние 10 сообщений диалога по точке.
+
+    В ответе есть поля ``contains_answer`` и ``blocked`` — они нужны
+    для истории 4.4 (логирование ответов ИИ-наставника).
+    """
+    point = (
+        await db.execute(select(Point).where(Point.order == order))
+    ).scalar_one_or_none()
+    if point is None:
+        raise HTTPException(status_code=404, detail="Точка не найдена")
+    rows = (
+        await db.execute(
+            select(ChatMessage)
+            .where(
+                ChatMessage.user_id == user.id,
+                ChatMessage.point_id == point.id,
+            )
+            .order_by(ChatMessage.created_at.desc())
+            .limit(10)
+        )
+    ).scalars().all()
+    return [ChatMessageOut.model_validate(r) for r in reversed(rows)]
+
+
+@router.post("/chat", response_model=ChatOut)
+async def chat(
+    payload: ChatIn,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> ChatOut:
+    """Отправка сообщения наставнику с учётом лимитов и фильтров.
+
+    Логика:
+    - ручные сообщения ограничены лимитом (по умолчанию 10 за точку);
+    - авторазбор после 3 ошибок не расходует лимит;
+    - ответы с правильным числовым ответом блокируются пост-фильтром
+      и помечаются ``contains_answer=True, blocked=True``.
+    """
+    point = (
+        await db.execute(select(Point).where(Point.order == payload.point_order))
+    ).scalar_one_or_none()
+    if point is None:
+        raise HTTPException(status_code=404, detail="Точка не найдена")
+
+    tutor = AITutorService(db)
+    result = await tutor.handle_message(user, point, payload.message)
+
+    if result.auto:
+        logger.info(
+            "Авторазбор наставника для ученика %s по точке %s",
+            user.session_code,
+            point.order,
+        )
+
+    # Отдаём последние 10 сообщений истории для UI
+    rows = (
+        await db.execute(
+            select(ChatMessage)
+            .where(
+                ChatMessage.user_id == user.id,
+                ChatMessage.point_id == point.id,
+            )
+            .order_by(ChatMessage.created_at.desc())
+            .limit(10)
+        )
+    ).scalars().all()
+    history = [ChatMessageOut.model_validate(r) for r in reversed(rows)]
+
+    return ChatOut(
+        reply=result.reply,
+        messages_left=result.messages_left,
+        auto=result.auto,
+        history=history,
+    )
+
+===== FILE: backend/app/routers/join.py =====
+"""Вход ученика по приглашению учителя (истории 6.14, 6.15).
+
+Ученик может присоединиться к группе двумя способами:
+- по ссылке ``/join/{token}`` (токен 12 символов);
+- по коду приглашения ``code`` (6 символов), который учитель диктует в классе.
+
+В обоих случаях ученик выбирает номер в журнале из списка свободных.
+"""
+from __future__ import annotations
+
+import logging
+from datetime import datetime, timezone
+
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.config import get_settings
+from app.database import get_db
+from app.models import Invitation, User
+from app.schemas import (
+    FreeNumbersOut,
+    JoinByCodeIn,
+    JoinByTokenIn,
+    SessionOut,
+)
+
+logger = logging.getLogger(__name__)
+router = APIRouter(prefix="/api/join", tags=["join"])
+
+MAX_JOURNAL_NUMBER = 30
+
+
+async def _get_active_invitation_by_token(
+    db: AsyncSession, token: str
+) -> Invitation:
+    """Ищет приглашение по токену и проверяет, что оно активно."""
+    inv = (
+        await db.execute(select(Invitation).where(Invitation.token == token))
+    ).scalar_one_or_none()
+    if inv is None:
+        raise HTTPException(status_code=404, detail="Приглашение не найдено")
+    if not inv.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Приглашение закрыто. Обратитесь к учителю",
+        )
+    return inv
+
+
+async def _get_active_invitation_by_code(
+    db: AsyncSession, code: str
+) -> Invitation:
+    """Ищет приглашение по коду (6 символов) и проверяет, что оно активно."""
+    normalized = code.strip().upper()
+    inv = (
+        await db.execute(select(Invitation).where(Invitation.code == normalized))
+    ).scalar_one_or_none()
+    if inv is None:
+        raise HTTPException(status_code=404, detail="Код приглашения не найден")
+    if not inv.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Приглашение закрыто. Обратитесь к учителю",
+        )
+    return inv
+
+
+async def _free_numbers(db: AsyncSession, invitation_id: int) -> list[int]:
+    """Свободные номера в приглашении (1..MAX_JOURNAL_NUMBER минус занятые)."""
+    used_rows = (
+        await db.execute(
+            select(User.journal_number).where(
+                User.invitation_id == invitation_id,
+                User.journal_number.is_not(None),
+            )
+        )
+    ).scalars().all()
+    used = {int(n) for n in used_rows if n is not None}
+    return [n for n in range(1, MAX_JOURNAL_NUMBER + 1) if n not in used]
+
+
+async def _attach_student(
+    db: AsyncSession,
+    user: User,
+    inv: Invitation,
+    journal_number: int,
+) -> None:
+    """Привязывает ученика к приглашению и номеру.
+
+    Проверки:
+    - номер свободен в этом приглашении;
+    - ученик не в другом приглашении (перепривязку делает учитель).
+    """
+    # Ученик уже в этом приглашении — идемпотентно возвращаем его номер
+    if user.invitation_id == inv.id and user.journal_number is not None:
+        return
+
+    # Ученик в другом приглашении — перепривязку делает учитель
+    if user.invitation_id is not None and user.invitation_id != inv.id:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                "Вы уже в группе другого учителя. "
+                "Обратитесь к учителю, чтобы он добавил вас в свою группу"
+            ),
+        )
+
+    # Номер занят?
+    existing = (
+        await db.execute(
+            select(User).where(
+                User.invitation_id == inv.id,
+                User.journal_number == journal_number,
+                User.id != user.id,
+            )
+        )
+    ).scalar_one_or_none()
+    if existing is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Этот номер уже занят. Выберите другой номер из списка",
+        )
+
+    user.invitation_id = inv.id
+    user.journal_number = journal_number
+    # Это вход самого ученика, а не добавление учителем — сбрасываем пометку
+    user.added_by_teacher_at = None
+    user.journal_released_at = None
+    user.journal_released_by = None
+    await db.commit()
+    await db.refresh(user)
+
+
+def _build_session_out(user: User, inv: Invitation) -> SessionOut:
+    """Собирает SessionOut с данными приглашения."""
+    return SessionOut(
+        session_code=user.session_code,
+        current_point=user.current_point,
+        is_completed=user.is_completed,
+        invitation_name=inv.name,
+        journal_number=user.journal_number,
+    )
+
+
+# ===========================================================================
+# ВАЖНО: Сначала идут статические маршруты (/by-code),
+# чтобы FastAPI не путал их с динамическими (/{token})
+# ===========================================================================
+
+@router.get("/by-code/{code}/free-numbers", response_model=FreeNumbersOut)
+async def free_numbers_by_code(
+    code: str,
+    db: AsyncSession = Depends(get_db),
+) -> FreeNumbersOut:
+    """Свободные номера для приглашения по коду (история 6.15)."""
+    inv = await _get_active_invitation_by_code(db, code)
+    numbers = await _free_numbers(db, inv.id)
+    return FreeNumbersOut(free_numbers=numbers, total=len(numbers))
+
+
+@router.post("/by-code", response_model=SessionOut)
+async def join_by_code(
+    payload: JoinByCodeIn,
+    request: Request,
+    response: Response,
+    db: AsyncSession = Depends(get_db),
+) -> SessionOut:
+    """Вход ученика по коду приглашения (история 6.15)."""
+    inv = await _get_active_invitation_by_code(db, payload.code)
+
+    settings = get_settings()
+    code = request.cookies.get(settings.cookie_name)
+    user: User | None = None
+    if code:
+        user = (
+            await db.execute(select(User).where(User.session_code == code))
+        ).scalar_one_or_none()
+    if user is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Сессия не найдена. Начните экскурсию заново",
+        )
+
+    await _attach_student(db, user, inv, payload.journal_number)
+
+    user.last_seen_at = datetime.now(timezone.utc)
+    await db.commit()
+    await db.refresh(user)
+
+    response.set_cookie(
+        settings.cookie_name,
+        user.session_code,
+        max_age=settings.session_lifetime_days * 24 * 3600,
+        httponly=False,
+        samesite="lax",
+        secure=settings.cookie_secure,
+    )
+    logger.info(
+        "Ученик %s присоединился к приглашению %s по коду под номером %s",
+        user.session_code,
+        inv.token,
+        user.journal_number,
+    )
+    return _build_session_out(user, inv)
+
+
+# ===========================================================================
+# Динамические маршруты (должны идти строго после статических)
+# ===========================================================================
+
+@router.get("/{token}/free-numbers", response_model=FreeNumbersOut)
+async def free_numbers_by_token(
+    token: str,
+    db: AsyncSession = Depends(get_db),
+) -> FreeNumbersOut:
+    """Свободные номера для приглашения по токену (история 6.14)."""
+    inv = await _get_active_invitation_by_token(db, token)
+    numbers = await _free_numbers(db, inv.id)
+    return FreeNumbersOut(free_numbers=numbers, total=len(numbers))
+
+
+@router.post("/{token}", response_model=SessionOut)
+async def join_by_token(
+    token: str,
+    payload: JoinByTokenIn,
+    request: Request,
+    response: Response,
+    db: AsyncSession = Depends(get_db),
+) -> SessionOut:
+    """Вход ученика по ссылке-приглашению (история 6.14).
+
+    Ученик выбирает номер из списка свободных. Если номер занят —
+    409. Если ученик уже в этом приглашении — возвращаем его сессию.
+    """
+    inv = await _get_active_invitation_by_token(db, token)
+
+    settings = get_settings()
+    code = request.cookies.get(settings.cookie_name)
+    user: User | None = None
+    if code:
+        user = (
+            await db.execute(select(User).where(User.session_code == code))
+        ).scalar_one_or_none()
+    if user is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Сессия не найдена. Начните экскурсию заново",
+        )
+
+    await _attach_student(db, user, inv, payload.journal_number)
+
+    user.last_seen_at = datetime.now(timezone.utc)
+    await db.commit()
+    await db.refresh(user)
+
+    response.set_cookie(
+        settings.cookie_name,
+        user.session_code,
+        max_age=settings.session_lifetime_days * 24 * 3600,
+        httponly=False,
+        samesite="lax",
+        secure=settings.cookie_secure,
+    )
+    logger.info(
+        "Ученик %s присоединился к приглашению %s под номером %s",
+        user.session_code,
+        inv.token,
+        user.journal_number,
+    )
+    return _build_session_out(user, inv)
+
+===== FILE: backend/app/routers/points.py =====
+"""Список точек и детали точки."""
+from __future__ import annotations
+
+from fastapi import APIRouter, Depends, HTTPException, status
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.database import get_db
+from app.dependencies import get_current_user
+from app.models import Point, Progress, User
+from app.schemas import PointBrief, PointDetailOut, PointsListOut
+
+router = APIRouter(prefix="/api/points", tags=["points"])
+
+
+async def _progress_map(db: AsyncSession, user_id: int) -> dict[int, Progress]:
+    """Прогресс пользователя, сгруппированный по point_id."""
+    rows = (
+        await db.execute(select(Progress).where(Progress.user_id == user_id))
+    ).scalars().all()
+    return {r.point_id: r for r in rows}
+
+
+@router.get("", response_model=PointsListOut)
+async def list_points(
+    user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)
+) -> PointsListOut:
+    """Список 10 точек с прогрессом (без правильных ответов)."""
+    points = (await db.execute(select(Point).order_by(Point.order))).scalars().all()
+    progress = await _progress_map(db, user.id)
+    briefs: list[PointBrief] = []
+    for pt in points:
+        pr = progress.get(pt.id)
+        status_value = pr.status if pr else "locked"
+        briefs.append(
+            PointBrief(
+                order=pt.order,
+                title=pt.title,
+                lat=pt.lat,
+                lon=pt.lon,
+                status=status_value,  # type: ignore[arg-type]
+            )
+        )
+    return PointsListOut(
+        points=briefs,
+        current_point=user.current_point,
+        is_completed=user.is_completed,
+    )
+
+
+@router.get("/{order}", response_model=PointDetailOut)
+async def get_point(
+    order: int,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> PointDetailOut:
+    """Детали точки.
+
+    - Заблокированные будущие точки не отдаём (история 1.2).
+    - Для пройденной точки отдаём панораму, справку и факт без задачи
+      (фронтенд сам решает, что показывать, по полю ``status``).
+    - ``story_text`` и ``fact_text`` отдаются всегда, но фронтенд
+      показывает их только после верного ответа (истории 2.1, 2.2).
+    """
+    if not 1 <= order <= 10:
+        raise HTTPException(status_code=404, detail="Точка не найдена")
+    point = (
+        await db.execute(select(Point).where(Point.order == order))
+    ).scalar_one_or_none()
+    if point is None:
+        raise HTTPException(status_code=404, detail="Точка не найдена")
+
+    progress = await _progress_map(db, user.id)
+    pr = progress.get(point.id)
+    if pr is None:
+        raise HTTPException(status_code=500, detail="Прогресс точки не инициализирован")
+
+    # Заблокированные будущие точки не раскрываем
+    if pr.status == "locked" and order > user.current_point:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Сначала пройди предыдущие остановки",
+        )
+
+    # Для текущей точки, если она ещё locked, помечаем available
+    if pr.status == "locked" and order == user.current_point:
+        pr.status = "available"
+        await db.commit()
+
+    can_show_solution = (
+        pr.status == "available"
+        and pr.attempts_count >= 3
+        and pr.auto_tutor_triggered
+        and not pr.manual_solved
+    )
+
+    return PointDetailOut(
+        order=point.order,
+        title=point.title,
+        story_text=point.story_text,
+        fact_text=point.fact_text,
+        text_description=point.text_description,
+        lat=point.lat,
+        lon=point.lon,
+        initial_heading=point.initial_heading,
+        initial_pitch=point.initial_pitch,
+        task_text=point.task_text,
+        task_type=point.task_type,  # type: ignore[arg-type]
+        answer_options=point.answer_options,
+        status=pr.status,  # type: ignore[arg-type]
+        attempts_count=pr.attempts_count,
+        hints_used=pr.hints_used,
+        auto_tutor_triggered=pr.auto_tutor_triggered,
+        can_show_solution=can_show_solution,
+    )

@@ -1,0 +1,1044 @@
+
+
+===== FILE: frontend/js/app.js =====
+/**
+ * Главный модуль: роутинг экранов и состояние.
+ * @module app
+ */
+import { createSession, resetProgress, health } from "./api.js";
+import {
+  getSessionCode,
+  rememberSessionCode,
+  saveLocal,
+  loadLocal,
+  clearLocal,
+} from "./session.js";
+import { renderWelcome } from "./screens/welcome.js";
+import { renderMap } from "./screens/map.js";
+import { renderPoint } from "./screens/point.js";
+import { renderResults } from "./screens/results.js";
+import { renderRestore } from "./screens/restore.js";
+import { renderJoin } from "./screens/join.js";
+import { renderTeacher } from "./screens/teacher.js";
+
+const screens = {
+  welcome: document.getElementById("screen-welcome"),
+  join: document.getElementById("screen-join"),
+  map: document.getElementById("screen-map"),
+  point: document.getElementById("screen-point"),
+  results: document.getElementById("screen-results"),
+  restore: document.getElementById("screen-restore"),
+  teacher: document.getElementById("screen-teacher"),
+};
+const toastEl = document.getElementById("toast");
+const bannerEl = document.getElementById("service-banner");
+
+/** @type {{ yandexKey: string, aiEnabled: boolean }} */
+const appState = { yandexKey: "", aiEnabled: false };
+let soundEnabled = false;
+
+function showToast(message) {
+  if (!toastEl) return;
+  toastEl.textContent = message;
+  toastEl.classList.remove("hidden");
+  clearTimeout(showToast._t);
+  showToast._t = setTimeout(() => toastEl.classList.add("hidden"), 2800);
+}
+
+/**
+ * Показывает только один экран.
+ * @param {keyof screens} name
+ */
+function showScreen(name) {
+  Object.entries(screens).forEach(([k, el]) => {
+    if (el) el.classList.toggle("hidden", k !== name);
+  });
+  window.scrollTo({ top: 0, behavior: "smooth" });
+}
+
+function persistProgress(currentPoint, isCompleted = false) {
+  const code = getSessionCode();
+  if (!code) return;
+  saveLocal({
+    sessionCode: code,
+    currentPoint,
+    isCompleted,
+  });
+}
+
+async function ensureSession() {
+  try {
+    const s = await createSession();
+    rememberSessionCode(s.session_code);
+    persistProgress(s.current_point, s.is_completed);
+    return s;
+  } catch (e) {
+    showToast("Нет соединения. Проверьте интернет и нажмите «Повторить».");
+    throw e;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Экраны
+// ---------------------------------------------------------------------------
+
+function openWelcome() {
+  showScreen("welcome");
+  renderWelcome(screens.welcome, {
+    onStart: async () => {
+      clearLocal();
+      try {
+        const s = await createSession();
+        rememberSessionCode(s.session_code);
+        persistProgress(s.current_point, s.is_completed);
+        openMap();
+      } catch {
+        showToast("Не удалось начать экскурсию. Проверьте подключение.");
+      }
+    },
+    onContinue: async (currentPoint) => {
+      try {
+        await ensureSession();
+        openPoint(currentPoint);
+      } catch {}
+    },
+    onRestoreSession: () => openRestore(),
+    onJoinByLink: (token) => openJoin("token", token),
+    onJoinByCode: () => openJoin("code"),
+  });
+}
+
+function openJoin(mode, token = "") {
+  showScreen("join");
+  renderJoin(screens.join, {
+    mode,
+    token,
+    showToast,
+    onJoined: (session) => {
+      if (session.is_completed) openResults();
+      else openMap();
+    },
+    onBack: () => openWelcome(),
+  });
+}
+
+function openRestore() {
+  showScreen("restore");
+  renderRestore(screens.restore, {
+    onRestored: (s) => {
+      if (s.is_completed) openResults();
+      else openMap();
+    },
+    onBack: () => openWelcome(),
+    showToast,
+  });
+}
+
+async function openMap() {
+  showScreen("map");
+  await renderMap(screens.map, {
+    onOpenPoint: (order) => openPoint(order),
+    onContinue: (order) => openPoint(order),
+    onReset: async () => {
+      try {
+        await resetProgress();
+        clearLocal();
+        const s = await createSession();
+        rememberSessionCode(s.session_code);
+        persistProgress(s.current_point, false);
+        showToast("Прогресс сброшен");
+        openWelcome();
+      } catch {
+        showToast("Не удалось сбросить прогресс.");
+      }
+    },
+    onResults: () => openResults(),
+  });
+}
+
+async function openPoint(order) {
+  showScreen("point");
+  await renderPoint(screens.point, order, {
+    yandexKey: appState.yandexKey,
+    onBack: () => openMap(),
+    onNext: () => {
+      const next = Math.min(order + 1, 10);
+      persistProgress(next, false);
+      if (order === 10) openResults();
+      else openPoint(next);
+    },
+    onCompleted: (ord) => {
+      persistProgress(Math.min(ord + 1, 10), ord === 10);
+    },
+    showToast,
+  });
+}
+
+async function openResults() {
+  showScreen("results");
+  await renderResults(screens.results, {
+    showToast,
+    onRestart: async () => {
+      try {
+        await resetProgress();
+        clearLocal();
+        const s = await createSession();
+        rememberSessionCode(s.session_code);
+        persistProgress(s.current_point, false);
+        openWelcome();
+      } catch {
+        showToast("Не удалось сбросить прогресс.");
+      }
+    },
+  });
+}
+
+function openTeacher() {
+  showScreen("teacher");
+  renderTeacher(screens.teacher, {
+    showToast,
+    onBack: () => openWelcome(),
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Инициализация
+// ---------------------------------------------------------------------------
+
+function setupSoundToggle() {
+  const btn = document.getElementById("sound-toggle");
+  if (!btn) return;
+  btn.addEventListener("click", () => {
+    soundEnabled = !soundEnabled;
+    btn.setAttribute("aria-pressed", soundEnabled ? "true" : "false");
+    btn.textContent = soundEnabled ? "🔊 Звук: вкл." : "🔊 Звук: выкл.";
+  });
+}
+
+function setupTeacherLink() {
+  const btn = document.getElementById("teacher-link");
+  if (btn) btn.addEventListener("click", openTeacher);
+}
+
+async function bootstrap() {
+  setupSoundToggle();
+  setupTeacherLink();
+
+  // Проверка localStorage на повреждённые данные
+  const local = loadLocal();
+  if (local && local.corrupted) {
+    showToast("Сохранённый прогресс повреждён. Начните экскурсию заново.");
+  }
+
+  // Health-check: баннер и ключ Яндекс.Карт
+  try {
+    const h = await health();
+    appState.aiEnabled = h.ai_enabled;
+    if (bannerEl && !h.is_active) {
+      bannerEl.classList.remove("hidden");
+    }
+    const meta = document.querySelector('meta[name="yandex-maps-key"]');
+    if (meta) appState.yandexKey = meta.getAttribute("content") || "";
+    // Прокидываем ключ в window для panorama.js
+    window.__YANDEX_MAPS_KEY__ = appState.yandexKey;
+  } catch {
+    showToast("Нет соединения. Проверьте интернет и нажмите «Повторить».");
+  }
+
+  // Восстановление сессии по cookie
+  const code = getSessionCode();
+  if (code) {
+    try {
+      await ensureSession();
+    } catch {
+      /* noop */
+    }
+  }
+
+  // Роутинг по URL
+  const path = window.location.pathname;
+  if (path.startsWith("/join/")) {
+    const token = path.split("/")[2] || "";
+    if (token && token !== "code") {
+      openJoin("token", token);
+    } else {
+      openJoin("code");
+    }
+  } else if (path === "/teacher") {
+    openTeacher();
+  } else {
+    openWelcome();
+  }
+}
+
+document.addEventListener("DOMContentLoaded", bootstrap);
+
+===== FILE: frontend/js/panorama.js =====
+/**
+ * Плеер панорамы Яндекс.Карт (API v2.1).
+ * @module panorama
+ */
+
+let ymapsLoaded = null;
+
+/**
+ * Динамически подгружает API Яндекс.Карт v2.1.
+ * @param {string} apiKey
+ * @returns {Promise<boolean>}
+ */
+export function loadYmaps(apiKey) {
+  if (ymapsLoaded) return ymapsLoaded;
+  ymapsLoaded = new Promise((resolve) => {
+    if (!apiKey) {
+      resolve(false);
+      return;
+    }
+    const script = document.createElement("script");
+    script.src = `https://api-maps.yandex.ru/2.1/?apikey=${encodeURIComponent(apiKey)}&lang=ru_RU&load=package.full,panorama.isSupported,panorama.locate,panorama.Player`;
+    script.async = true;
+    script.onload = () => {
+      window.ymaps.ready(() => resolve(true));
+    };
+    script.onerror = () => resolve(false);
+    document.head.appendChild(script);
+    // Таймаут на случай медленной сети
+    setTimeout(() => resolve(!!window.ymaps), 8000);
+  });
+  return ymapsLoaded;
+}
+
+/**
+ * Инициализирует панораму в контейнере.
+ * @param {HTMLElement} container
+ * @param {{lat:number,lon:number,heading:number,pitch:number}} coords
+ * @param {(err: Error)=>void} [onError]
+ * @returns {Promise<{reset:()=>void}|null>}
+ */
+export async function initPanorama(container, coords, onError) {
+  const ready = await loadYmaps(window.__YANDEX_MAPS_KEY__ || "");
+  if (!ready || !window.ymaps) {
+    onError?.(new Error("Панорама недоступна"));
+    return null;
+  }
+  try {
+    // Ищем панораму по координатам
+    const panoramas = await window.ymaps.panorama.locate([coords.lat, coords.lon]);
+    if (!panoramas || panoramas.length === 0) {
+      onError?.(new Error("Точная панорама не найдена"));
+      return null;
+    }
+    const pano = panoramas[0];
+    const player = new window.ymaps.panorama.Player(container, pano, {
+      direction: [coords.heading, coords.pitch],
+    });
+    return {
+      reset: () => {
+        // Сброс направления
+        player.setDirection([coords.heading, coords.pitch]);
+      },
+    };
+  } catch (e) {
+    onError?.(e);
+    return null;
+  }
+}
+
+===== FILE: frontend/js/screens/chat.js =====
+/**
+ * Окно ИИ-наставника.
+ * @module screens/chat
+ */
+import { sendChat, getChatHistory } from "../api.js";
+
+const QUICK = [
+  "Я не понимаю условие",
+  "Как это считать?",
+  "Дай подсказку",
+];
+
+/**
+ * Открывает чат.
+ * @param {{pointOrder:number, taskText:string}} ctx
+ */
+export async function openChat(ctx) {
+  let existing = document.getElementById("chat-window");
+  if (existing) existing.remove();
+
+  const win = document.createElement("section");
+  win.id = "chat-window";
+  win.className = "chat-window";
+  win.setAttribute("role", "dialog");
+  win.setAttribute("aria-label", "ИИ-наставник");
+  win.innerHTML = `
+    <div class="chat-header">
+      <strong>ИИ-наставник</strong>
+      <button class="btn btn-ghost" id="chat-close" aria-label="Закрыть чат">✕</button>
+    </div>
+    <div class="chat-messages" id="chat-messages" aria-live="polite"></div>
+    <div class="quick-buttons" id="chat-quick"></div>
+    <div class="chat-input-row">
+      <input class="input" id="chat-input" maxlength="300"
+             placeholder="Напиши вопрос (1–300 символов)" aria-label="Сообщение наставнику" />
+      <button class="btn" id="chat-send" disabled aria-label="Отправить сообщение">Отправить</button>
+    </div>
+    <div class="chat-input-row" style="border-top:1px solid #eee">
+      <button class="btn btn-ghost" id="chat-back">Вернуться к задаче</button>
+      <span id="chat-left" class="attempts" aria-live="polite"></span>
+    </div>
+  `;
+  document.body.appendChild(win);
+
+  const messagesEl = win.querySelector("#chat-messages");
+  const input = win.querySelector("#chat-input");
+  const sendBtn = win.querySelector("#chat-send");
+  const leftEl = win.querySelector("#chat-left");
+  const quickEl = win.querySelector("#chat-quick");
+
+  /**
+   * Отрисовка сообщения.
+   * @param {{role:string, content:string, is_auto?:boolean}} m
+   */
+  function appendMessage(m) {
+    const div = document.createElement("div");
+    div.className = `chat-msg ${m.role}${m.is_auto ? " auto" : ""}`;
+    div.textContent = m.content;
+    messagesEl.appendChild(div);
+    messagesEl.scrollTop = messagesEl.scrollHeight;
+  }
+
+  try {
+    const history = await getChatHistory(ctx.pointOrder);
+    history.forEach(appendMessage);
+  } catch {
+    appendMessage({ role: "assistant", content: "История диалога пуста." });
+  }
+
+  function refreshSendState() {
+    const v = input.value.trim();
+    sendBtn.disabled = v.length === 0;
+  }
+  input.addEventListener("input", refreshSendState);
+  refreshSendState();
+
+  input.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter" && !sendBtn.disabled) sendBtn.click();
+  });
+
+  async function doSend(text) {
+    const message = (text ?? input.value).trim();
+    if (!message) return;
+    appendMessage({ role: "user", content: message });
+    input.value = "";
+    refreshSendState();
+    try {
+      const res = await sendChat(ctx.pointOrder, message);
+      // Отрисовываем только последний ответ (история уже подтянута)
+      appendMessage({ role: "assistant", content: res.reply, is_auto: res.auto });
+      leftEl.textContent = `Осталось сообщений: ${res.messages_left}`;
+      if (res.messages_left === 0) {
+        appendMessage({
+          role: "assistant",
+          content: "Давай попробуем ещё раз с новыми силами",
+        });
+        input.disabled = true;
+        sendBtn.disabled = true;
+      }
+    } catch (e) {
+      appendMessage({
+        role: "assistant",
+        content:
+          e.status === 422
+            ? "Сообщение не отправлено: проверьте текст (1–300 символов)."
+            : "Не удалось отправить сообщение. Проверьте подключение",
+      });
+    }
+  }
+
+  sendBtn.addEventListener("click", () => doSend());
+
+  QUICK.forEach((text) => {
+    const b = document.createElement("button");
+    b.className = "btn btn-ghost";
+    b.style.fontSize = ".85rem";
+    b.textContent = text;
+    b.addEventListener("click", () => doSend(text));
+    quickEl.appendChild(b);
+  });
+
+  win.querySelector("#chat-close").addEventListener("click", () => win.remove());
+  win.querySelector("#chat-back").addEventListener("click", () => win.remove());
+  input.focus();
+}
+
+===== FILE: frontend/js/screens/join.js =====
+/**
+ * Экран входа по приглашению (истории 6.14, 6.15).
+ * @module screens/join
+ */
+import { joinByToken, joinByCode, getFreeNumbersByToken, getFreeNumbersByCode } from "../api.js";
+import { rememberSessionCode, saveLocal } from "../session.js";
+
+/**
+ * @param {HTMLElement} root
+ * @param {{ mode: "token"|"code", token?: string, showToast: (m:string)=>void, onJoined: (s:any)=>void, onBack: ()=>void }} opts
+ */
+export async function renderJoin(root, opts) {
+  const { mode, token, showToast, onJoined, onBack } = opts;
+
+  root.innerHTML = `
+    <div class="card">
+      <h2 id="join-title">Присоединиться к группе</h2>
+      <p>Введите номер в журнале, который выдал учитель, и выберите его из списка свободных.</p>
+      ${mode === "code" ? `
+        <label class="field">
+          <span>Код приглашения (6 символов)</span>
+          <input id="join-code" class="input" maxlength="6" autocomplete="off" />
+        </label>
+      ` : ``}
+      <label class="field">
+        <span>Номер в журнале</span>
+        <select id="join-number" class="input"></select>
+      </label>
+      <div class="actions">
+        <button id="join-submit" class="btn" disabled>Присоединиться</button>
+        <button id="join-back" class="btn btn-ghost">Назад</button>
+      </div>
+      <p id="join-error" class="error-text"></p>
+    </div>
+  `;
+
+  const codeInput = root.querySelector("#join-code");
+  const numberSelect = root.querySelector("#join-number");
+  const submitBtn = root.querySelector("#join-submit");
+  const backBtn = root.querySelector("#join-back");
+  const errorEl = root.querySelector("#join-error");
+
+  async function loadNumbers() {
+    try {
+      let data;
+      if (mode === "token") {
+        data = await getFreeNumbersByToken(token);
+      } else {
+        const code = codeInput.value.trim().toUpperCase();
+        if (code.length !== 6) {
+          numberSelect.innerHTML = `<option value="">Сначала введите код</option>`;
+          submitBtn.disabled = true;
+          return;
+        }
+        data = await getFreeNumbersByCode(code);
+      }
+      if (!data.free_numbers.length) {
+        numberSelect.innerHTML = `<option value="">Все номера заняты</option>`;
+        submitBtn.disabled = true;
+        errorEl.textContent = "Все номера заняты. Обратитесь к учителю.";
+        return;
+      }
+      numberSelect.innerHTML = data.free_numbers
+        .map((n) => `<option value="${n}">${n}</option>`)
+        .join("");
+      submitBtn.disabled = false;
+      errorEl.textContent = "";
+    } catch (e) {
+      errorEl.textContent = e.message || "Не удалось загрузить номера.";
+      submitBtn.disabled = true;
+    }
+  }
+
+  if (mode === "code") {
+    codeInput.addEventListener("input", loadNumbers);
+  } else {
+    await loadNumbers();
+  }
+
+  submitBtn.addEventListener("click", async () => {
+    const number = Number(numberSelect.value);
+    if (!number) return;
+    submitBtn.disabled = true;
+    errorEl.textContent = "";
+    try {
+      let session;
+      if (mode === "token") {
+        session = await joinByToken(token, number);
+      } else {
+        session = await joinByCode(codeInput.value.trim().toUpperCase(), number);
+      }
+      rememberSessionCode(session.session_code);
+      saveLocal({
+        sessionCode: session.session_code,
+        currentPoint: session.current_point,
+        isCompleted: session.is_completed,
+      });
+      showToast(`Вы в группе «${session.invitation_name}», номер ${session.journal_number}`);
+      onJoined(session);
+    } catch (e) {
+      errorEl.textContent = e.message || "Не удалось присоединиться.";
+      submitBtn.disabled = false;
+    }
+  });
+
+  backBtn.addEventListener("click", onBack);
+}
+
+===== FILE: frontend/js/screens/map.js =====
+/**
+ * Карта маршрута (история 1.3).
+ * @module screens/map
+ */
+import { getPoints } from "../api.js";
+
+export async function renderMap(root, opts) {
+  const { onOpenPoint, onContinue, onReset, onResults } = opts;
+
+  root.innerHTML = `<div class="card"><p>Загрузка карты...</p></div>`;
+
+  let data;
+  try {
+    data = await getPoints();
+  } catch (e) {
+    root.innerHTML = `<div class="card"><p class="error-text">Не удалось загрузить карту.</p></div>`;
+    return;
+  }
+
+  const { points, current_point, is_completed } = data;
+
+  root.innerHTML = `
+    <div class="card">
+      <div style="display: flex; justify-content: space-between; align-items: center;">
+        <h2 id="map-title">Карта маршрута</h2>
+        <div>
+          <button id="btn-results" class="btn btn-small btn-ghost">Результаты</button>
+          <button id="btn-reset" class="btn btn-small btn-danger">Сбросить</button>
+        </div>
+      </div>
+      
+      ${is_completed ? `<div class="success-text" style="margin-bottom: 16px;">Ты прошёл весь маршрут!</div>` : ''}
+
+      <div class="map-grid">
+        ${points.map(p => `
+          <div class="map-point" data-status="${p.status}" data-order="${p.order}">
+            <div style="font-weight: bold;">${p.order}. ${p.title}</div>
+            <div style="font-size: 0.9em; color: #666; margin-top: 4px;">
+              Статус: ${getStatusText(p.status)}
+            </div>
+          </div>
+        `).join("")}
+      </div>
+
+      <div style="margin-top: 24px;">
+        ${!is_completed ? `<button id="btn-continue" class="btn btn-success">Продолжить с точки ${current_point}</button>` : ''}
+      </div>
+    </div>
+  `;
+
+  // Обработчики кликов по точкам
+  root.querySelectorAll(".map-point").forEach(el => {
+    el.addEventListener("click", () => {
+      const status = el.dataset.status;
+      const order = Number(el.dataset.order);
+      if (status === "locked") {
+        alert("Сначала пройди предыдущие остановки");
+        return;
+      }
+      onOpenPoint(order);
+    });
+  });
+
+  const btnContinue = root.querySelector("#btn-continue");
+  if (btnContinue) {
+    btnContinue.addEventListener("click", () => onContinue(current_point));
+  }
+
+  root.querySelector("#btn-results").addEventListener("click", onResults);
+  root.querySelector("#btn-reset").addEventListener("click", () => {
+    if (confirm("Точно начать заново? Прогресс будет потерян.")) {
+      onReset();
+    }
+  });
+}
+
+function getStatusText(status) {
+  const map = {
+    locked: "Закрыто",
+    available: "Доступно",
+    solved: "Пройдено",
+    solved_with_help: "Пройдено с помощью",
+  };
+  return map[status] || status;
+}
+
+===== FILE: frontend/js/screens/point.js =====
+/**
+ * Экран точки: задача → панорама → справка → факт.
+ * @module screens/point
+ */
+import { getPoint, submitAnswer, getSolution } from "../api.js";
+import { initPanorama } from "../panorama.js";
+import { openChat } from "./chat.js";
+
+/**
+ * @param {HTMLElement} root
+ * @param {number} order
+ * @param {{ yandexKey: string, onBack: ()=>void, onNext: ()=>void, onCompleted: (ord:number)=>void, showToast: (m:string)=>void }} opts
+ */
+export async function renderPoint(root, order, opts) {
+  const { onBack, onNext, onCompleted, showToast, yandexKey } = opts;
+
+  root.innerHTML = `<div class="card"><p>Загрузка...</p></div>`;
+  let point;
+  try {
+    point = await getPoint(order);
+  } catch (e) {
+    showToast(e.message || "Не удалось загрузить точку.");
+    onBack();
+    return;
+  }
+
+  const isPassed = point.status === "solved" || point.status === "solved_with_help";
+
+  // Базовая структура экрана
+  root.innerHTML = `
+    <div class="card">
+      <div class="point-header">
+        <h2 id="point-title">${point.order}. ${point.title}</h2>
+        <span class="status-badge status-${point.status}">${getStatusText(point.status)}</span>
+      </div>
+
+      <!-- Блок 1: Задача (показывается всегда, если не решена) -->
+      <div id="task-block" class="${isPassed ? 'hidden' : ''}">
+        <div class="task-text">${point.task_text}</div>
+        <div class="task-input-group">
+          <input type="number" id="answer-input" class="input" placeholder="Введите число" />
+          <button id="submit-answer" class="btn">Проверить</button>
+        </div>
+        <p id="task-feedback" class="feedback-text"></p>
+        <div class="task-actions">
+          <button id="show-chat" class="btn btn-ghost">Подсказка (ИИ)</button>
+          <button id="show-solution" class="btn btn-secondary ${point.can_show_solution ? '' : 'hidden'}">Показать решение по шагам</button>
+        </div>
+        <div id="solution-block" class="hidden text-mode"></div>
+      </div>
+
+      <!-- Блок 2: Панорама и рассказ (показывается только если решено) -->
+      <div id="story-block" class="${isPassed ? '' : 'hidden'}">
+        <div class="panorama-wrap">
+          <div id="panorama-container"></div>
+          <div id="panorama-loading" class="panorama-loading">Загрузка панорамы...</div>
+        </div>
+        <div class="panorama-controls">
+          <button id="reset-view" class="btn btn-small">Сбросить вид</button>
+          <button id="text-mode-btn" class="btn btn-small btn-secondary">Показать текст вместо панорамы</button>
+        </div>
+        <div id="text-mode-block" class="text-mode hidden">
+          ${point.text_description}
+        </div>
+
+        <div class="story-content">
+          <h3>Краеведческая справка</h3>
+          <p>${point.story_text}</p>
+          <button id="speak-story" class="btn btn-small btn-ghost">🔊 Прослушать</button>
+
+          <h3>Интересный факт</h3>
+          <p>${point.fact_text}</p>
+        </div>
+      </div>
+
+      <!-- Кнопки навигации -->
+      <div class="nav-actions">
+        <button id="btn-back" class="btn btn-ghost">← К карте</button>
+        <button id="btn-next" class="btn ${isPassed ? '' : 'hidden'}">
+          ${point.order === 10 ? 'Завершить' : 'Дальше →'}
+        </button>
+      </div>
+    </div>
+
+    <!-- Модалка для чата (упрощённо) -->
+    <div id="chat-container" class="chat-window hidden"></div>
+  `;
+
+  // --- ЛОГИКА ЗАДАЧИ ---
+  const answerInput = root.querySelector("#answer-input");
+  const submitBtn = root.querySelector("#submit-answer");
+  const feedbackEl = root.querySelector("#task-feedback");
+  const solutionBtn = root.querySelector("#show-solution");
+  const solutionBlock = root.querySelector("#solution-block");
+  const taskBlock = root.querySelector("#task-block");
+  const storyBlock = root.querySelector("#story-block");
+  const nextBtn = root.querySelector("#btn-next");
+
+  // Если задача уже решена, сразу инициализируем панораму
+  if (isPassed) {
+    initPanoramaBlock();
+  }
+
+  submitBtn.addEventListener("click", async () => {
+    const answer = answerInput.value.trim();
+    if (!answer) return;
+    submitBtn.disabled = true;
+    feedbackEl.textContent = "Проверяем...";
+
+    try {
+      const res = await submitAnswer(point.order, Number(answer));
+      if (res.correct) {
+        feedbackEl.className = "feedback-text success-text";
+        feedbackEl.textContent = "Молодец! Ответ верный.";
+        taskBlock.classList.add("hidden");
+        storyBlock.classList.remove("hidden");
+        nextBtn.classList.remove("hidden");
+        initPanoramaBlock();
+        onCompleted(point.order);
+      } else {
+        feedbackEl.className = "feedback-text error-text";
+        feedbackEl.textContent = res.message || "Ответ неверный. Попробуйте ещё раз.";
+        if (res.can_show_solution) {
+          solutionBtn.classList.remove("hidden");
+        }
+        // Если сработал авторазбор, открываем чат
+        if (res.auto_tutor_triggered) {
+          openChat();
+        }
+      }
+    } catch (e) {
+      feedbackEl.className = "feedback-text error-text";
+      feedbackEl.textContent = e.message;
+    } finally {
+      submitBtn.disabled = false;
+    }
+  });
+
+  solutionBtn.addEventListener("click", async () => {
+    try {
+      const sol = await getSolution(point.order);
+      solutionBtn.classList.add("hidden");
+      solutionBlock.innerHTML = `<h3>Решение по шагам:</h3><ol>${sol.steps.map(s => `<li>${s}</li>`).join("")}</ol>
+        <p><strong>Ответ: ${sol.correct_answer}</strong></p>`;
+      solutionBlock.classList.remove("hidden");
+
+      // После просмотра решения задача считается пройденной
+      taskBlock.classList.add("hidden");
+      storyBlock.classList.remove("hidden");
+      nextBtn.classList.remove("hidden");
+      initPanoramaBlock();
+      onCompleted(point.order);
+    } catch (e) {
+      showToast(e.message);
+    }
+  });
+
+  // --- ЛОГИКА ПАНОРАМЫ И ТЕКСТА ---
+  let panoramaInstance = null;
+
+  async function initPanoramaBlock() {
+    const panoContainer = root.querySelector("#panorama-container");
+    const loadingEl = root.querySelector("#panorama-loading");
+    const textModeBlock = root.querySelector("#text-mode-block");
+
+    const coords = {
+      lat: point.lat,
+      lon: point.lon,
+      heading: point.initial_heading,
+      pitch: point.initial_pitch,
+    };
+
+    try {
+      panoramaInstance = await initPanorama(panoContainer, coords, (err) => {
+        // Если ошибка (нет ключа или панорамы), показываем текст
+        loadingEl.classList.add("hidden");
+        textModeBlock.classList.remove("hidden");
+        panoContainer.classList.add("hidden");
+      });
+      loadingEl.classList.add("hidden");
+    } catch (e) {
+      loadingEl.classList.add("hidden");
+      textModeBlock.classList.remove("hidden");
+    }
+  }
+
+  root.querySelector("#reset-view")?.addEventListener("click", () => {
+    if (panoramaInstance && panoramaInstance.reset) {
+      panoramaInstance.reset();
+    }
+  });
+
+  root.querySelector("#text-mode-btn")?.addEventListener("click", () => {
+    const textModeBlock = root.querySelector("#text-mode-block");
+    const panoContainer = root.querySelector("#panorama-container");
+    textModeBlock.classList.toggle("hidden");
+    panoContainer.classList.toggle("hidden");
+  });
+
+  // Озвучка
+  root.querySelector("#speak-story")?.addEventListener("click", () => {
+    if ("speechSynthesis" in window) {
+      const utterance = new SpeechSynthesisUtterance(point.story_text);
+      utterance.lang = "ru-RU";
+      window.speechSynthesis.cancel(); // Сбросить предыдущее
+      window.speechSynthesis.speak(utterance);
+    } else {
+      showToast("Озвучивание не поддерживается браузером.");
+    }
+  });
+
+  // --- ЧАТ С ИИ ---
+  function openChatWindow() {
+    openChat({
+      pointOrder: point.order,
+      onClose: () => {
+        // Если нужно что-то сделать при закрытии чата
+      },
+      showToast,
+    });
+  }
+
+  root.querySelector("#show-chat")?.addEventListener("click", openChatWindow);
+
+  // --- НАВИГАЦИЯ ---
+  root.querySelector("#btn-back").addEventListener("click", onBack);
+  nextBtn.addEventListener("click", onNext);
+}
+
+function getStatusText(status) {
+  const map = {
+    locked: "Закрыто",
+    available: "Доступно",
+    solved: "Решено",
+    solved_with_help: "Решено с помощью",
+  };
+  return map[status] || status;
+}
+
+===== FILE: frontend/js/screens/restore.js =====
+/**
+ * Восстановление по коду сессии (история 6.4).
+ * @module screens/restore
+ */
+import { restoreSession } from "../api.js";
+import { rememberSessionCode } from "../session.js";
+
+export function renderRestore(root, opts) {
+  const { onRestored, onBack, showToast } = opts;
+
+  root.innerHTML = `
+    <div class="card">
+      <h2 id="restore-title">Восстановление сессии</h2>
+      <p>Введите код сессии (8 символов), чтобы вернуться к экскурсии.</p>
+      <div class="field">
+        <input id="restore-code" class="input" maxlength="8" placeholder="Например: A1B2C3D4" />
+      </div>
+      <div class="actions" style="display: flex; gap: 12px; margin-top: 16px;">
+        <button id="btn-restore-submit" class="btn">Продолжить</button>
+        <button id="btn-restore-back" class="btn btn-ghost">Назад</button>
+      </div>
+      <p id="restore-error" class="error-text"></p>
+    </div>
+  `;
+
+  const input = root.querySelector("#restore-code");
+  const submitBtn = root.querySelector("#btn-restore-submit");
+  const backBtn = root.querySelector("#btn-restore-back");
+  const errorEl = root.querySelector("#restore-error");
+
+  submitBtn.addEventListener("click", async () => {
+    const code = input.value.trim().toUpperCase();
+    if (code.length !== 8) {
+      errorEl.textContent = "Код должен содержать 8 символов.";
+      return;
+    }
+    submitBtn.disabled = true;
+    errorEl.textContent = "";
+
+    try {
+      const session = await restoreSession(code);
+      rememberSessionCode(session.session_code);
+      showToast("Сессия восстановлена!");
+      onRestored(session);
+    } catch (e) {
+      errorEl.textContent = e.message || "Код сессии не найден.";
+    } finally {
+      submitBtn.disabled = false;
+    }
+  });
+
+  backBtn.addEventListener("click", onBack);
+}
+
+===== FILE: frontend/js/screens/results.js =====
+/**
+ * Финальный экран и итоги (история 6.1).
+ * @module screens/results
+ */
+import { getResults } from "../api.js";
+
+export async function renderResults(root, opts) {
+  const { showToast, onRestart } = opts;
+
+  root.innerHTML = `<div class="card"><p>Загрузка результатов...</p></div>`;
+
+  let res;
+  try {
+    res = await getResults();
+  } catch (e) {
+    root.innerHTML = `<div class="card"><p class="error-text">Не удалось загрузить результаты.</p></div>`;
+    return;
+  }
+
+  root.innerHTML = `
+    <div class="card">
+      <h2 id="results-title">${res.is_completed ? "Ты прошёл весь маршрут!" : "Твои результаты"}</h2>
+      
+      ${res.invitation_name ? `
+        <div class="info-badge" style="background: #e6f0f7; padding: 8px 12px; border-radius: 8px; margin-bottom: 16px;">
+          👨‍🏫 Вы в группе учителя: <strong>${res.invitation_name}</strong>. Ваш номер в журнале: <strong>${res.journal_number}</strong>.
+        </div>
+      ` : ''}
+
+      <div style="margin: 16px 0;">
+        <p><strong>Код сессии:</strong> <span class="code-badge">${res.session_code}</span></p>
+        <p style="font-size: 0.9em; color: #666;">Сохраните этот код, чтобы вернуться к результатам на другом устройстве.</p>
+      </div>
+
+      <table class="results-table">
+        <thead>
+          <tr>
+            <th>Точка</th>
+            <th>Статус</th>
+            <th>Попытки</th>
+            <th>Подсказки</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${res.teacher_table.map(t => `
+            <tr>
+              <td>${t.order}. ${t.title}</td>
+              <td>${getStatusText(t.status)}</td>
+              <td>${t.attempts_count}</td>
+              <td>${t.hints_used ? "Да" : "Нет"}</td>
+            </tr>
+          `).join("")}
+        </tbody>
+      </table>
+
+      <div style="margin-top: 24px; display: flex; gap: 12px; flex-wrap: wrap;">
+        <button id="btn-restart" class="btn">Пройти ещё раз</button>
+        <button id="btn-map" class="btn btn-ghost">На карту</button>
+      </div>
+      
+      <p class="muted" style="margin-top: 16px; font-size: 0.85em;">${res.privacy_note}</p>
+    </div>
+  `;
+
+  root.querySelector("#btn-restart").addEventListener("click", onRestart);
+  root.querySelector("#btn-map").addEventListener("click", () => {
+    // Если есть колбэк на карту, можно вызвать его, но проще просто перезагрузить
+    window.location.href = "/";
+  });
+}
+
+function getStatusText(status) {
+  const map = {
+    solved: "Самостоятельно",
+    solved_with_help: "С помощью",
+    locked: "Закрыто",
+    available: "В процессе",
+  };
+  return map[status] || status;
+}
