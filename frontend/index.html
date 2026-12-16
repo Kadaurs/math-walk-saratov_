@@ -4,31 +4,42 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <meta name="theme-color" content="#0b4f6c" />
+  <meta name="yandex-maps-key" content="2ff61262-e912-48c5-b5a5-cfbc41ba273e" />
   <title>Математическая прогулка по Саратову</title>
   <link rel="stylesheet" href="/css/styles.css" />
 </head>
 <body>
   <a class="skip-link" href="#main">Перейти к основному содержимому</a>
+
+  <div id="service-banner" class="service-banner hidden" role="alert">
+    Сервис подсказок временно недоступен, но ты можешь решать задачи сам.
+  </div>
+
   <header class="app-header">
     <h1 class="app-title">Математическая прогулка по Саратову</h1>
     <div class="header-actions">
       <button id="sound-toggle" class="btn btn-ghost" aria-pressed="false" aria-label="Включить звук">
         🔊 Звук: выкл.
       </button>
+      <button id="teacher-link" class="btn btn-ghost" aria-label="Перейти на экран учителя">
+        Я учитель
+      </button>
     </div>
   </header>
 
   <main id="main" class="app-main">
     <section id="screen-welcome" class="screen" aria-labelledby="welcome-title"></section>
+    <section id="screen-join" class="screen hidden" aria-labelledby="join-title"></section>
     <section id="screen-map" class="screen hidden" aria-labelledby="map-title"></section>
     <section id="screen-point" class="screen hidden" aria-labelledby="point-title"></section>
     <section id="screen-results" class="screen hidden" aria-labelledby="results-title"></section>
     <section id="screen-restore" class="screen hidden" aria-labelledby="restore-title"></section>
+    <section id="screen-teacher" class="screen hidden" aria-labelledby="teacher-title"></section>
     <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
   </main>
 
   <footer class="app-footer">
-    <small>Образовательная экскурсия · 10 точек · 2 класс</small>
+    <small>Образовательная экскурсия · 10 точек · 2–4 класс</small>
   </footer>
 
   <script type="module" src="/js/app.js"></script>

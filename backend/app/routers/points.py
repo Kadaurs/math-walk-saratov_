@@ -8,7 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.database import get_db
 from app.dependencies import get_current_user
 from app.models import Point, Progress, User
-from app.schemas import PointDetailOut, PointBrief, PointsListOut
+from app.schemas import PointBrief, PointDetailOut, PointsListOut
 
 router = APIRouter(prefix="/api/points", tags=["points"])
 
@@ -25,7 +25,7 @@ async def _progress_map(db: AsyncSession, user_id: int) -> dict[int, Progress]:
 async def list_points(
     user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)
 ) -> PointsListOut:
-    """Список 8 точек с прогрессом (без правильных ответов)."""
+    """Список 10 точек с прогрессом (без правильных ответов)."""
     points = (await db.execute(select(Point).order_by(Point.order))).scalars().all()
     progress = await _progress_map(db, user.id)
     briefs: list[PointBrief] = []
@@ -54,7 +54,14 @@ async def get_point(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> PointDetailOut:
-    """Детали точки. Заблокированные будущие точки не отдаём."""
+    """Детали точки.
+
+    - Заблокированные будущие точки не отдаём (история 1.2).
+    - Для пройденной точки отдаём панораму, справку и факт без задачи
+      (фронтенд сам решает, что показывать, по полю ``status``).
+    - ``story_text`` и ``fact_text`` отдаются всегда, но фронтенд
+      показывает их только после верного ответа (истории 2.1, 2.2).
+    """
     if not 1 <= order <= 10:
         raise HTTPException(status_code=404, detail="Точка не найдена")
     point = (
@@ -75,7 +82,7 @@ async def get_point(
             detail="Сначала пройди предыдущие остановки",
         )
 
-    # Для пройденной/текущей точки отмечаем «available», если ещё locked
+    # Для текущей точки, если она ещё locked, помечаем available
     if pr.status == "locked" and order == user.current_point:
         pr.status = "available"
         await db.commit()
@@ -91,6 +98,7 @@ async def get_point(
         order=point.order,
         title=point.title,
         story_text=point.story_text,
+        fact_text=point.fact_text,
         text_description=point.text_description,
         lat=point.lat,
         lon=point.lon,

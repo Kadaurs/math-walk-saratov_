@@ -28,8 +28,12 @@ async def get_db() -> AsyncIterator[AsyncSession]:
 
 
 async def init_db() -> None:
-    """Создаёт таблицы (для прототипа; в проде — Alembic)."""
-    from app import models  # noqa: F401  (регистрирует модели)
+    """Создаёт таблицы (для прототипа; в проде — Alembic).
+
+    Импорт ``app.models`` регистрирует все модели, включая ``SystemSettings``,
+    в ``Base.metadata``, поэтому ``create_all`` создаст и её.
+    """
+    from app import models  # noqa: F401
 
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)

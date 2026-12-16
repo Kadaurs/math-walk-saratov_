@@ -1,92 +1,85 @@
 /**
- * Карта маршрута: 8 точек со статусами.
+ * Карта маршрута (история 1.3).
  * @module screens/map
  */
 import { getPoints } from "../api.js";
 
-/**
- * Рендерит карту.
- * @param {HTMLElement} root
- * @param {{
- *   onOpenPoint: (order:number) => void,
- *   onContinue: (order:number) => void,
- *   onReset: () => void,
- *   onResults: () => void,
- * }} handlers
- */
-export async function renderMap(root, handlers) {
-  root.innerHTML = `<div class="card"><h2 id="map-title">Карта маршрута</h2>
-    <p>Загрузка…</p></div>`;
+export async function renderMap(root, opts) {
+  const { onOpenPoint, onContinue, onReset, onResults } = opts;
+
+  root.innerHTML = `<div class="card"><p>Загрузка карты...</p></div>`;
+
   let data;
   try {
     data = await getPoints();
   } catch (e) {
-    root.innerHTML = `<div class="card"><h2 id="map-title">Карта маршрута</h2>
-      <p class="error-text">Не удалось загрузить маршрут. Проверьте подключение.</p>
-      <button class="btn" id="retry">Повторить</button></div>`;
-    root.querySelector("#retry").addEventListener("click", () => renderMap(root, handlers));
+    root.innerHTML = `<div class="card"><p class="error-text">Не удалось загрузить карту.</p></div>`;
     return;
   }
 
-  const cards = data.points
-    .map((p) => {
-      const statusText = {
-        locked: "Заблокировано",
-        available: "Доступно",
-        solved: "Решено",
-        solved_with_help: "Решено с помощью",
-      }[p.status];
-      return `
-        <div class="map-point" data-status="${p.status}" data-order="${p.order}"
-             tabindex="0" role="button" aria-label="${p.title}, ${statusText}">
-          <strong>${p.order}. ${p.title}</strong>
-          <div><small>${statusText}</small></div>
-        </div>`;
-    })
-    .join("");
+  const { points, current_point, is_completed } = data;
 
   root.innerHTML = `
     <div class="card">
-      <h2 id="map-title">Карта маршрута</h2>
-      <p>Открывай точки по порядку. Текущая точка подсвечена.</p>
-      <div class="map-grid">${cards}</div>
-      <div class="actions" style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px">
-        <button id="continue-current" class="btn btn-success">Продолжить с текущей точки</button>
-        <button id="show-results" class="btn btn-secondary">Результаты</button>
-        <button id="reset-all" class="btn btn-danger">Сбросить прогресс</button>
+      <div style="display: flex; justify-content: space-between; align-items: center;">
+        <h2 id="map-title">Карта маршрута</h2>
+        <div>
+          <button id="btn-results" class="btn btn-small btn-ghost">Результаты</button>
+          <button id="btn-reset" class="btn btn-small btn-danger">Сбросить</button>
+        </div>
+      </div>
+      
+      ${is_completed ? `<div class="success-text" style="margin-bottom: 16px;">Ты прошёл весь маршрут!</div>` : ''}
+
+      <div class="map-grid">
+        ${points.map(p => `
+          <div class="map-point" data-status="${p.status}" data-order="${p.order}">
+            <div style="font-weight: bold;">${p.order}. ${p.title}</div>
+            <div style="font-size: 0.9em; color: #666; margin-top: 4px;">
+              Статус: ${getStatusText(p.status)}
+            </div>
+          </div>
+        `).join("")}
+      </div>
+
+      <div style="margin-top: 24px;">
+        ${!is_completed ? `<button id="btn-continue" class="btn btn-success">Продолжить с точки ${current_point}</button>` : ''}
       </div>
     </div>
   `;
 
-  const isAnyProgress = data.points.some((p) => p.status !== "locked");
-  root.querySelector("#reset-all").disabled = !isAnyProgress;
-
-  root.querySelectorAll(".map-point").forEach((el) => {
-    const order = Number(el.dataset.order);
-    const status = el.dataset.status;
-    const activate = () => {
+  // Обработчики кликов по точкам
+  root.querySelectorAll(".map-point").forEach(el => {
+    el.addEventListener("click", () => {
+      const status = el.dataset.status;
+      const order = Number(el.dataset.order);
       if (status === "locked") {
         alert("Сначала пройди предыдущие остановки");
         return;
       }
-      handlers.onOpenPoint(order);
-    };
-    el.addEventListener("click", activate);
-    el.addEventListener("keydown", (ev) => {
-      if (ev.key === "Enter" || ev.key === " ") {
-        ev.preventDefault();
-        activate();
-      }
+      onOpenPoint(order);
     });
   });
 
-  root.querySelector("#continue-current").addEventListener("click", () => {
-    handlers.onContinue(data.current_point);
-  });
-  root.querySelector("#show-results").addEventListener("click", () => handlers.onResults());
-  root.querySelector("#reset-all").addEventListener("click", () => {
-    if (confirm("Сбросить весь прогресс? Это действие нельзя отменить.")) {
-      handlers.onReset();
+  const btnContinue = root.querySelector("#btn-continue");
+  if (btnContinue) {
+    btnContinue.addEventListener("click", () => onContinue(current_point));
+  }
+
+  root.querySelector("#btn-results").addEventListener("click", onResults);
+  root.querySelector("#btn-reset").addEventListener("click", () => {
+    if (confirm("Точно начать заново? Прогресс будет потерян.")) {
+      onReset();
     }
   });
+}
+
+function getStatusText(status) {
+  const map = {
+    locked: "Закрыто",
+    available: "Доступно",
+    solved: "Пройдено",
+    solved_with_help: "Пройдено с помощью",
+  };
+  return map[status] || status;
 }

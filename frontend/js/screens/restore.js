@@ -1,65 +1,53 @@
 /**
- * Экран восстановления сессии по коду (история 1.5 / 6.4).
+ * Восстановление по коду сессии (история 6.4).
  * @module screens/restore
  */
 import { restoreSession } from "../api.js";
-import { rememberSessionCode, saveLocal } from "../session.js";
+import { rememberSessionCode } from "../session.js";
 
-export function renderRestore(root, handlers) {
+export function renderRestore(root, opts) {
+  const { onRestored, onBack, showToast } = opts;
+
   root.innerHTML = `
     <div class="card">
-      <h2 id="restore-title">Восстановление экскурсии</h2>
-      <p>Введите код сессии из 8 символов, чтобы вернуться к своей экскурсии.</p>
-      <label for="session-code-input" class="sr-only">Код сессии (8 символов)</label>
-      <input id="session-code-input" class="input" maxlength="8" autocomplete="off"
-             placeholder="A1B2C3D4" style="text-transform:uppercase" />
-      <p class="error-text hidden" id="restore-error"></p>
-      <div class="actions" style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px">
-        <button id="restore-continue" class="btn btn-success" disabled>Продолжить экскурсию</button>
-        <button id="restore-back" class="btn btn-ghost">Назад</button>
+      <h2 id="restore-title">Восстановление сессии</h2>
+      <p>Введите код сессии (8 символов), чтобы вернуться к экскурсии.</p>
+      <div class="field">
+        <input id="restore-code" class="input" maxlength="8" placeholder="Например: A1B2C3D4" />
       </div>
-      <p style="margin-top:12px">
-        <small><a href="/teacher/restore">Я учитель, вернуться на экран учителя</a></small><br/>
-        <small><a href="#" id="restore-start-new">Я ученик, начать заново</a></small>
-      </p>
+      <div class="actions" style="display: flex; gap: 12px; margin-top: 16px;">
+        <button id="btn-restore-submit" class="btn">Продолжить</button>
+        <button id="btn-restore-back" class="btn btn-ghost">Назад</button>
+      </div>
+      <p id="restore-error" class="error-text"></p>
     </div>
   `;
 
-  const input = root.querySelector("#session-code-input");
+  const input = root.querySelector("#restore-code");
+  const submitBtn = root.querySelector("#btn-restore-submit");
+  const backBtn = root.querySelector("#btn-restore-back");
   const errorEl = root.querySelector("#restore-error");
-  const continueBtn = root.querySelector("#restore-continue");
 
-  input.addEventListener("input", () => {
-    input.value = input.value.toUpperCase().replace(/[^A-Z0-9]/g, "");
-    continueBtn.disabled = input.value.length !== 8;
-    errorEl.classList.add("hidden");
-  });
-
-  continueBtn.addEventListener("click", async () => {
-    const code = input.value.trim();
+  submitBtn.addEventListener("click", async () => {
+    const code = input.value.trim().toUpperCase();
     if (code.length !== 8) {
-      errorEl.textContent = "Код сессии должен состоять из 8 символов.";
-      errorEl.classList.remove("hidden");
+      errorEl.textContent = "Код должен содержать 8 символов.";
       return;
     }
+    submitBtn.disabled = true;
+    errorEl.textContent = "";
+
     try {
-      const s = await restoreSession(code);
-      rememberSessionCode(s.session_code);
-      saveLocal({
-        sessionCode: s.session_code,
-        currentPoint: s.current_point,
-        isCompleted: s.is_completed,
-      });
-      handlers.onRestored(s);
+      const session = await restoreSession(code);
+      rememberSessionCode(session.session_code);
+      showToast("Сессия восстановлена!");
+      onRestored(session);
     } catch (e) {
-      errorEl.textContent = e.message || "Код сессии не найден. Проверьте код и попробуйте снова.";
-      errorEl.classList.remove("hidden");
+      errorEl.textContent = e.message || "Код сессии не найден.";
+    } finally {
+      submitBtn.disabled = false;
     }
   });
 
-  root.querySelector("#restore-back").addEventListener("click", () => handlers.onBack());
-  root.querySelector("#restore-start-new").addEventListener("click", (ev) => {
-    ev.preventDefault();
-    handlers.onBack();
-  });
+  backBtn.addEventListener("click", onBack);
 }

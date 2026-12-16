@@ -1,255 +1,215 @@
 /**
- * Экран точки: панорама/текст, рассказ, задача.
+ * Экран точки: задача → панорама → справка → факт.
  * @module screens/point
  */
 import { getPoint, submitAnswer, getSolution } from "../api.js";
 import { initPanorama } from "../panorama.js";
-import { createSpeakButton, stopSpeech } from "../speech.js";
 import { openChat } from "./chat.js";
-
+import { speak } from "../sound.js";
 /**
- * Рендерит точку.
  * @param {HTMLElement} root
  * @param {number} order
- * @param {{
- *   onBack: () => void,
- *   onNext: () => void,
- *   onCompleted: (order:number) => void,
- *   showToast: (msg:string) => void,
- *   yandexKey: string,
- * }} handlers
+ * @param {{ yandexKey: string, onBack: ()=>void, onNext: ()=>void, onCompleted: (ord:number)=>void, showToast: (m:string)=>void }} opts
  */
-export async function renderPoint(root, order, handlers) {
-  root.innerHTML = `<div class="card"><p>Загрузка точки…</p></div>`;
+export async function renderPoint(root, order, opts) {
+  const { onBack, onNext, onCompleted, showToast } = opts;
+
+  root.innerHTML = `<div class="card"><p>Загрузка...</p></div>`;
   let point;
   try {
     point = await getPoint(order);
   } catch (e) {
-    const msg = e.status === 403 ? "Сначала пройди предыдущие остановки" : "Не удалось загрузить точку. Проверьте подключение.";
-    root.innerHTML = `<div class="card"><p class="error-text">${msg}</p>
-      <button id="back" class="btn">К карте</button></div>`;
-    root.querySelector("#back").addEventListener("click", () => handlers.onBack());
+    showToast(e.message || "Не удалось загрузить точку.");
+    onBack();
     return;
   }
 
-  const isSolved = point.status === "solved" || point.status === "solved_with_help";
-  let showingText = false;
-  let panorama = null;
+  const isPassed = point.status === "solved" || point.status === "solved_with_help";
 
   root.innerHTML = `
     <div class="card">
-      <h2 id="point-title">${point.order}. ${point.title}</h2>
-      <div id="panorama-block">
+      <div class="point-header">
+        <h2 id="point-title">${point.order}. ${point.title}</h2>
+        <span class="status-badge status-${point.status}">${getStatusText(point.status)}</span>
+      </div>
+
+      <div id="task-block" class="${isPassed ? 'hidden' : ''}">
+        <div class="task-text">${point.task_text}</div>
+        <div class="task-input-group">
+          <input type="number" id="answer-input" class="input" placeholder="Введите число" />
+          <button id="submit-answer" class="btn">Проверить</button>
+        </div>
+        <p id="task-feedback" class="feedback-text"></p>
+        <div class="task-actions">
+          <button id="show-chat" class="btn btn-ghost">Подсказка (ИИ)</button>
+          <button id="show-solution" class="btn btn-secondary ${point.can_show_solution ? '' : 'hidden'}">Показать решение по шагам</button>
+        </div>
+        <div id="solution-block" class="hidden text-mode"></div>
+      </div>
+
+      <div id="story-block" class="${isPassed ? '' : 'hidden'}">
         <div class="panorama-wrap">
-          <div id="panorama-container" aria-label="Панорама: ${point.title}"></div>
-          <div class="panorama-loading" id="pano-loading">Загрузка панорамы…</div>
+          <div id="panorama-container"></div>
+          <div id="panorama-loading" class="panorama-loading">Загрузка панорамы...</div>
         </div>
-        <p class="attempts">Покрути панораму мышкой или пальцем.</p>
         <div class="panorama-controls">
-          <button class="btn btn-ghost" id="reset-view">Сбросить вид</button>
-          <button class="btn btn-ghost" id="show-text">Показать текст вместо панорамы</button>
+          <button id="reset-view" class="btn btn-small">Сбросить вид</button>
+          <button id="text-mode-btn" class="btn btn-small btn-secondary">Показать текст вместо панорамы</button>
+        </div>
+        <div id="text-mode-block" class="text-mode hidden">
+          ${point.text_description}
+        </div>
+
+        <div class="story-content">
+          <h3>Краеведческая справка</h3>
+          <p>${point.story_text}</p>
+          <button id="speak-story" class="btn btn-small btn-ghost">🔊 Прослушать</button>
+
+          <h3>Интересный факт</h3>
+          <p>${point.fact_text}</p>
         </div>
       </div>
-      <div id="text-block" class="text-mode hidden" role="region"
-           aria-label="Текстовое описание точки: ${point.title}">
-        ${point.text_description}
+
+      <div class="nav-actions">
+        <button id="btn-back" class="btn btn-ghost">← К карте</button>
+        <button id="btn-next" class="btn ${isPassed ? '' : 'hidden'}">
+          ${point.order === 10 ? 'Завершить' : 'Дальше →'}
+        </button>
       </div>
-      <div style="margin-top:12px" id="story-actions"></div>
-      <p id="story-text" style="margin-top:12px">${point.story_text}</p>
-      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px">
-        <button class="btn" id="to-task">К задаче</button>
-        <button class="btn btn-ghost" id="back-to-map">К карте</button>
-      </div>
-    </div>
-    <div class="card" id="task-card">
-      <h3>Задача</h3>
-      <p>${point.task_text}</p>
-      <p class="attempts">Попытка ${point.attempts_count} из 3</p>
-      <div id="task-input"></div>
-      <div id="task-message" aria-live="polite"></div>
-      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px">
-        <button class="btn" id="check-btn" disabled>Проверить</button>
-        <button class="btn btn-ghost" id="hint-btn">Подсказка</button>
-        <button class="btn btn-danger hidden" id="solution-btn">Показать решение по шагам</button>
-        <button class="btn btn-success hidden" id="next-btn">Дальше</button>
-      </div>
-      <div id="solution-block" class="hidden" style="margin-top:12px"></div>
     </div>
   `;
 
-  // Кнопка «Прослушать»
-  const storyActions = root.querySelector("#story-actions");
-  storyActions.appendChild(createSpeakButton(point.story_text));
+  const answerInput = root.querySelector("#answer-input");
+  const submitBtn = root.querySelector("#submit-answer");
+  const feedbackEl = root.querySelector("#task-feedback");
+  const solutionBtn = root.querySelector("#show-solution");
+  const solutionBlock = root.querySelector("#solution-block");
+  const taskBlock = root.querySelector("#task-block");
+  const storyBlock = root.querySelector("#story-block");
+  const nextBtn = root.querySelector("#btn-next");
 
-  // Панорама
-  const panoContainer = root.querySelector("#panorama-container");
-  const loading = root.querySelector("#pano-loading");
-  window.__YANDEX_MAPS_KEY__ = handlers.yandexKey || "";
-  if (!handlers.yandexKey) {
-    // Нет ключа — сразу текстовый режим
-    loading.classList.add("hidden");
-    root.querySelector("#panorama-block").classList.add("hidden");
-    root.querySelector("#text-block").classList.remove("hidden");
-    showingText = true;
-  } else {
-    initPanorama(
-      panoContainer,
-      {
-        lat: point.lat,
-        lon: point.lon,
-        heading: point.initial_heading,
-        pitch: point.initial_pitch,
-      },
-      () => {
-        loading.classList.add("hidden");
-        root.querySelector("#panorama-block").classList.add("hidden");
-        root.querySelector("#text-block").classList.remove("hidden");
-        showingText = true;
-      }
-    )
-      .then((viewer) => {
-        loading.classList.add("hidden");
-        panorama = viewer;
-      })
-      .catch(() => {
-        loading.classList.add("hidden");
-        root.querySelector("#panorama-block").classList.add("hidden");
-        root.querySelector("#text-block").classList.remove("hidden");
-        showingText = true;
-      });
+  if (isPassed) {
+    initPanoramaBlock();
   }
 
-  root.querySelector("#reset-view").addEventListener("click", () => panorama?.reset());
-  root.querySelector("#show-text").addEventListener("click", () => {
-    showingText = !showingText;
-    root.querySelector("#panorama-block").classList.toggle("hidden", showingText);
-    root.querySelector("#text-block").classList.toggle("hidden", !showingText);
-    panorama?.reset();
-  });
+  submitBtn.addEventListener("click", async () => {
+    const answer = answerInput.value.trim();
+    if (!answer) return;
+    submitBtn.disabled = true;
+    feedbackEl.textContent = "Проверяем...";
 
-  root.querySelector("#to-task").addEventListener("click", () => {
-    stopSpeech();
-    root.querySelector("#task-card").scrollIntoView({ behavior: "smooth" });
-  });
-  root.querySelector("#back-to-map").addEventListener("click", () => {
-    stopSpeech();
-    handlers.onBack();
-  });
-  root.querySelector("#hint-btn").addEventListener("click", () => {
-    openChat({ pointOrder: point.order, taskText: point.task_text });
-  });
-
-  // UI задачи
-  const taskInput = root.querySelector("#task-input");
-  const checkBtn = root.querySelector("#check-btn");
-  const messageEl = root.querySelector("#task-message");
-  const solutionBtn = root.querySelector("#solution-btn");
-  const nextBtn = root.querySelector("#next-btn");
-  let currentValue = "";
-
-  function buildInput() {
-    if (point.task_type === "choice") {
-      taskInput.innerHTML = `<ul class="choice-list">
-        ${point.answer_options
-          .map(
-            (opt, i) => `<li><label><input type="radio" name="choice" value="${opt}" id="ch${i}"/>
-            <span>${opt}</span></label></li>`
-          )
-          .join("")}
-      </ul>`;
-      taskInput.querySelectorAll("input[name=choice]").forEach((inp) => {
-        inp.addEventListener("change", () => {
-          currentValue = inp.value;
-          checkBtn.disabled = false;
-        });
-      });
-    } else {
-      taskInput.innerHTML = `<input class="input" id="numeric-input"
-        inputmode="numeric" pattern="-?[0-9]*" placeholder="Введи число" />`;
-      const inp = taskInput.querySelector("#numeric-input");
-      inp.addEventListener("input", () => {
-        currentValue = inp.value.trim();
-        checkBtn.disabled = currentValue.length === 0;
-      });
-    }
-  }
-
-  async function refreshAfterSolve(status) {
-    if (status === "solved" || status === "solved_with_help") {
-      messageEl.textContent = status === "solved"
-        ? "Решено самостоятельно 🎉"
-        : "Точка засчитана как «решено с помощью» ✅";
-      messageEl.className = "success-text";
-      checkBtn.disabled = true;
-      solutionBtn.classList.add("hidden");
-      nextBtn.classList.remove("hidden");
-      nextBtn.addEventListener("click", () => handlers.onNext());
-      handlers.onCompleted(point.order);
-    }
-  }
-
-  buildInput();
-  if (isSolved) {
-    await refreshAfterSolve(point.status);
-  }
-
-  // Если уже доступна кнопка решения
-  if (point.can_show_solution) {
-    solutionBtn.classList.remove("hidden");
-  }
-
-  checkBtn.addEventListener("click", async () => {
-    let value = currentValue;
-    if (!value) return;
-    if (point.task_type === "numeric") {
-      // Очистка лишних символов
-      value = value.replace(/\s+/g, "").replace(/[^0-9-]/g, "");
-      if (value === "" || value === "-") {
-        messageEl.textContent = "Похоже, в поле лишние символы. Введите, пожалуйста, просто число.";
-        messageEl.className = "error-text";
-        return;
-      }
-      const num = Number(value);
-      if (num < 0) {
-        messageEl.textContent = "Подумай, может ли ответ быть отрицательным?";
-        messageEl.className = "error-text";
-        return;
-      }
-    }
     try {
-      const res = await submitAnswer(point.order, point.task_type === "numeric" ? Number(value) : value);
-      messageEl.textContent = res.message;
-      messageEl.className = res.correct ? "success-text" : "error-text";
-      root.querySelector(".attempts").textContent = `Попытка ${point.attempts_count + (res.correct ? 0 : 1)} из 3`;
+      const res = await submitAnswer(point.order, Number(answer));
       if (res.correct) {
-        await refreshAfterSolve(res.status);
+        feedbackEl.className = "feedback-text success-text";
+        feedbackEl.textContent = "Молодец! Ответ верный.";
+        taskBlock.classList.add("hidden");
+        storyBlock.classList.remove("hidden");
+        nextBtn.classList.remove("hidden");
+        initPanoramaBlock();
+        onCompleted(point.order);
       } else {
-        point.attempts_count += 1;
-        if (res.can_show_solution) solutionBtn.classList.remove("hidden");
+        feedbackEl.className = "feedback-text error-text";
+        feedbackEl.textContent = res.message || "Ответ неверный. Попробуйте ещё раз.";
+        if (res.can_show_solution) {
+          solutionBtn.classList.remove("hidden");
+        }
+        if (res.auto_tutor_triggered) {
+          openChatWindow();
+        }
       }
     } catch (e) {
-      messageEl.textContent = e.message || "Не удалось отправить ответ. Проверьте подключение.";
-      messageEl.className = "error-text";
+      feedbackEl.className = "feedback-text error-text";
+      feedbackEl.textContent = e.message;
+    } finally {
+      submitBtn.disabled = false;
     }
   });
 
   solutionBtn.addEventListener("click", async () => {
     try {
-      const res = await getSolution(point.order);
-      const block = root.querySelector("#solution-block");
-      block.classList.remove("hidden");
-      block.innerHTML = `
-        <h4>Решение по шагам</h4>
-        <ol>${res.steps.map((s) => `<li>${s}</li>`).join("")}</ol>
-        <p><strong>Правильный ответ: ${res.correct_answer}</strong></p>
-        <button class="btn btn-success" id="understood">Понятно, дальше</button>
-      `;
-      block.querySelector("#understood").addEventListener("click", () => handlers.onNext());
+      const sol = await getSolution(point.order);
       solutionBtn.classList.add("hidden");
-      await refreshAfterSolve("solved_with_help");
+      solutionBlock.innerHTML = `<h3>Решение по шагам:</h3><ol>${sol.steps.map(s => `<li>${s}</li>`).join("")}</ol>
+        <p><strong>Ответ: ${sol.correct_answer}</strong></p>`;
+      solutionBlock.classList.remove("hidden");
+
+      taskBlock.classList.add("hidden");
+      storyBlock.classList.remove("hidden");
+      nextBtn.classList.remove("hidden");
+      initPanoramaBlock();
+      onCompleted(point.order);
     } catch (e) {
-      messageEl.textContent = e.message || "Не удалось получить решение.";
-      messageEl.className = "error-text";
+      showToast(e.message);
     }
   });
+
+  let panoramaInstance = null;
+
+  async function initPanoramaBlock() {
+    const panoContainer = root.querySelector("#panorama-container");
+    const loadingEl = root.querySelector("#panorama-loading");
+    const textModeBlock = root.querySelector("#text-mode-block");
+
+    const coords = {
+      lat: point.lat,
+      lon: point.lon,
+      heading: point.initial_heading,
+      pitch: point.initial_pitch,
+    };
+
+    try {
+      panoramaInstance = await initPanorama(panoContainer, coords, () => {
+        loadingEl.classList.add("hidden");
+        textModeBlock.classList.remove("hidden");
+        panoContainer.classList.add("hidden");
+      });
+      loadingEl.classList.add("hidden");
+    } catch (e) {
+      loadingEl.classList.add("hidden");
+      textModeBlock.classList.remove("hidden");
+    }
+  }
+
+  root.querySelector("#reset-view")?.addEventListener("click", () => {
+    if (panoramaInstance && panoramaInstance.reset) {
+      panoramaInstance.reset();
+    }
+  });
+
+  root.querySelector("#text-mode-btn")?.addEventListener("click", () => {
+    const textModeBlock = root.querySelector("#text-mode-block");
+    const panoContainer = root.querySelector("#panorama-container");
+    textModeBlock.classList.toggle("hidden");
+    panoContainer.classList.toggle("hidden");
+  });
+
+  root.querySelector("#speak-story")?.addEventListener("click", () => {
+    const ok = speak(point.story_text);
+    if (!ok) {
+      showToast("Звук выключен или озвучивание недоступно.");
+    }
+  });
+
+  function openChatWindow() {
+    openChat({
+      pointOrder: point.order,
+      taskText: point.task_text,
+    });
+  }
+
+  root.querySelector("#show-chat")?.addEventListener("click", openChatWindow);
+
+  root.querySelector("#btn-back").addEventListener("click", onBack);
+  nextBtn.addEventListener("click", onNext);
+}
+
+function getStatusText(status) {
+  const map = {
+    locked: "Закрыто",
+    available: "Доступно",
+    solved: "Решено",
+    solved_with_help: "Решено с помощью",
+  };
+  return map[status] || status;
 }

@@ -12,18 +12,26 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
-from app.models import AIRequestLog, ChatMessage, Point, Progress, User
+from app.models import AIRequestLog, ChatMessage, Point, User
 
 logger = logging.getLogger(__name__)
 
 SYSTEM_PROMPT = (
-    "Ты — добрый помощник для второклассника на математической прогулке по Саратову. "
-    "Ты НИКОГДА не называешь числовой ответ задачи. "
+    "Ты — добрый помощник для ученика 2–4 класса на математической прогулке по Саратову. "
+    "Ты НИКОГДА не называешь числовой ответ задачи и НИКОГДА не подсказываешь, "
+    "какое именно действие (сложение, вычитание, умножение, деление) нужно выполнить. "
+    "Ты только задаёшь наводящие вопросы и помогаешь ученику самому догадаться. "
     "На просьбу сказать ответ отвечай: "
     "«Я не могу назвать ответ, но давай решим вместе. С чего начнём?» "
-    "Ты задаёшь наводящие вопросы, хвалишь за старание, объясняешь простыми словами. "
+    "Задачи бывают разные: в одно действие, в два-три действия, на время, "
+    "на разные единицы измерения (метры, сантиметры, рубли, часы), с лишними данными. "
+    "Помогай ребёнку отличать важное от лишнего, но не называй действие. "
     "Если ученик грубит или говорит не по теме, мягко возвращай его к задаче. "
-    "Отвечай коротко: 1–3 предложения."
+    "Отвечай коротко: 1–2 предложения, не больше. "
+    "Не пиши в ответе слова «Пользователь» и «Ассистент»."
+    "Никогда не используй слова «вычтем», «сложим», «умножим», «разделим», «прибавим», «отнимем». Вместо этого спрашивай: «Что нам известно?», «В каких единицах измерения?», «Как сравнить эти числа?»."
+    "Если ученик ответил верно — похвали его и предложи перейти к следующему шагу, не повторяй вопрос."
+    "Похвали ученика, если он дал финальный правильный ответ"
 )
 
 PROFANITY = {
@@ -40,7 +48,6 @@ OFFTOPIC_RETURN = (
     "Что тебе подсказывает условие?"
 )
 
-# Регулярка на попытки попросить прямой ответ
 _ANSWER_REQUEST_RE = re.compile(
     r"\b(скажи|назови|дай|подскажи)\b[^.?!]{0,20}\b(ответ|решение|число|цифр)",
     re.IGNORECASE,
@@ -70,10 +77,21 @@ def _is_answer_request(text: str) -> bool:
 def _is_offtopic(text: str, task_text: str) -> bool:
     """Офтопик — если ни одного математического/предметного слова."""
     math_words = {
+        # Арифметика
         "сколько", "слож", "выч", "плюс", "минус", "задач", "услов",
         "ответ", "реш", "чисел", "цифр", "перв", "втор", "трет",
         "больше", "меньше", "всего", "итог", "сумм", "разност",
-        "умнож", "дел", "груп", "цвет", "машин", "цветов", "людей",
+        "умнож", "дел", "груп", "цвет",
+        # Время
+        "час", "минут", "секунд", "утр", "вечер", "день", "сутк",
+        # Единицы измерения
+        "метр", "сантиметр", "километр", "миллиметр",
+        "грамм", "килограмм", "литр",
+        # Деньги
+        "рубл", "стоил", "цена", "стоимость", "копе",
+        # Предметные слова из задач
+        "машин", "цветов", "людей", "шаров", "колонн", "спектакл",
+        "тюльпан", "клумб", "фонар", "арк", "фотограф",
     }
     lowered = text.lower()
     if any(w in lowered for w in math_words):
@@ -83,6 +101,36 @@ def _is_offtopic(text: str, task_text: str) -> bool:
         return False
     return True
 
+
+def _leaks_answer(reply: str, point: Point) -> bool:
+    """Проверяет, не назван ли в ответе правильный числовой ответ."""
+    if point.task_type != "numeric":
+        return False
+    try:
+        correct = int(point.correct_answer)
+    except (TypeError, ValueError):
+        return False
+    return bool(re.search(rf"\b{correct}\b", reply))
+
+_ACTION_WORDS = (
+    "вычтем", "вычесть", "вычитаем", "вычитание",
+    "сложим", "сложить", "складываем", "сложение",
+    "умножим", "умножить", "умножаем", "умножение",
+    "разделим", "разделить", "делим", "деление",
+    "прибавим", "прибавить", "прибавляем",
+    "отнимем", "отнять", "отнимаем",
+)
+
+ACTION_REFUSAL = (
+    "Давай подумаем вместе: что нам известно в задаче? "
+    "Прочитай условие и скажи, какие числа ты видишь."
+)
+
+
+def _names_action(reply: str) -> bool:
+    """Проверяет, называет ли ответ математическое действие."""
+    lowered = reply.lower()
+    return any(w in lowered for w in _ACTION_WORDS)
 
 class AITutorService:
     """Наставник: провайдер (реальный или эмулятор) + фильтры + логирование."""
@@ -103,7 +151,9 @@ class AITutorService:
         )
         return int(result.scalar_one())
 
-    async def _history(self, user_id: int, point_id: int, limit: int = 10) -> list[ChatMessage]:
+    async def _history(
+        self, user_id: int, point_id: int, limit: int = 10
+    ) -> list[ChatMessage]:
         """Последние сообщения диалога (в обратном порядке из БД — переворачиваем)."""
         result = await self.db.execute(
             select(ChatMessage)
@@ -129,10 +179,12 @@ class AITutorService:
             "model": self.settings.ai_model,
             "messages": messages,
             "temperature": 0.4,
-            "max_tokens": 300,
+            "max_tokens": 150,
         }
         headers = {"Authorization": f"Bearer {self.settings.ai_api_key}"}
-        async with httpx.AsyncClient(timeout=self.settings.ai_timeout_seconds) as client:
+        async with httpx.AsyncClient(
+            timeout=self.settings.ai_timeout_seconds
+        ) as client:
             resp = await client.post(url, json=payload, headers=headers)
             resp.raise_for_status()
             data = resp.json()
@@ -144,7 +196,11 @@ class AITutorService:
         lowered = user_text.lower()
         if _is_answer_request(user_text):
             return REFUSAL_ANSWER
-        if "не понимаю" in lowered or "непонятно" in lowered or "услови" in lowered:
+        if (
+            "не понимаю" in lowered
+            or "непонятно" in lowered
+            or "услови" in lowered
+        ):
             return (
                 "Давай разберём условие по шагам: что известно? "
                 "Прочитай первое предложение и скажи, о чём оно."
@@ -182,15 +238,27 @@ class AITutorService:
                 "Давай говорить по-доброму. Я рядом и помогу с задачей — "
                 "с какого шага начнём?"
             )
-            await self._persist_chat(user.id, point.id, "user", text, is_auto=False)
-            await self._persist_chat(user.id, point.id, "assistant", safe_reply, is_auto=False)
+            await self._persist_chat(
+                user.id, point.id, "user", text,
+                is_auto=False, contains_answer=False, blocked=False,
+            )
+            await self._persist_chat(
+                user.id, point.id, "assistant", safe_reply,
+                is_auto=False, contains_answer=False, blocked=False,
+            )
             remaining = self.settings.ai_manual_message_limit - manual_count - 1
-            return TutorReply(reply=safe_reply, messages_left=max(0, remaining), auto=False)
+            return TutorReply(
+                reply=safe_reply, messages_left=max(0, remaining), auto=False
+            )
 
         if _is_answer_request(text):
-            await self._persist_chat(user.id, point.id, "user", text, is_auto=False)
             await self._persist_chat(
-                user.id, point.id, "assistant", REFUSAL_ANSWER, is_auto=False
+                user.id, point.id, "user", text,
+                is_auto=False, contains_answer=False, blocked=False,
+            )
+            await self._persist_chat(
+                user.id, point.id, "assistant", REFUSAL_ANSWER,
+                is_auto=False, contains_answer=False, blocked=False,
             )
             remaining = self.settings.ai_manual_message_limit - manual_count - 1
             return TutorReply(
@@ -198,9 +266,13 @@ class AITutorService:
             )
 
         if _is_offtopic(text, point.task_text):
-            await self._persist_chat(user.id, point.id, "user", text, is_auto=False)
             await self._persist_chat(
-                user.id, point.id, "assistant", OFFTOPIC_RETURN, is_auto=False
+                user.id, point.id, "user", text,
+                is_auto=False, contains_answer=False, blocked=False,
+            )
+            await self._persist_chat(
+                user.id, point.id, "assistant", OFFTOPIC_RETURN,
+                is_auto=False, contains_answer=False, blocked=False,
             )
             remaining = self.settings.ai_manual_message_limit - manual_count - 1
             return TutorReply(
@@ -215,34 +287,53 @@ class AITutorService:
                 "role": "system",
                 "content": (
                     f"Точка: {point.title}. Задача: {point.task_text}. "
-                    "Правильный ответ НЕ называй. Веди ученика вопросами."
+                    "Правильный ответ НЕ называй. Веди ученика вопросами. "
+                    "Если в задаче есть лишние данные — помоги их отличить."
                 ),
             },
         ]
         for m in history:
+            if m.role == "assistant" and _names_action(m.content):
+                continue
             messages.append({"role": m.role, "content": m.content})
-        messages.append({"role": "user", "content": text})
 
-        await self._persist_chat(user.id, point.id, "user", text, is_auto=False)
+        await self._persist_chat(
+            user.id, point.id, "user", text,
+            is_auto=False, contains_answer=False, blocked=False,
+        )
 
         started = time.perf_counter()
         error: str | None = None
         raw: dict[str, Any] = {}
+        contains_answer = False
+        blocked = False
         try:
             reply, raw = await self._call_provider(messages)
         except Exception as exc:  # noqa: BLE001
             error = f"{type(exc).__name__}: {exc}"
             logger.warning("Ошибка ИИ-наставника: %s", error)
-            reply = (
-                "Наставник не может ответить прямо сейчас. Попробуйте позже."
-            )
+            reply = "Наставник не может ответить прямо сейчас. Попробуйте позже."
         latency_ms = int((time.perf_counter() - started) * 1000)
 
         # Пост-фильтр: если модель всё же выдала число из ответа, заменим
         if _leaks_answer(reply, point):
+            contains_answer = True
+            blocked = True
             reply = REFUSAL_ANSWER
+        if history:
+            last_assistant = next(
+                (m.content for m in reversed(history) if m.role == "assistant"), ""
+            )
+            if last_assistant and reply.strip().lower() == last_assistant.strip().lower():
+                reply = "Отлично! Ты справился с этим шагом. Что будем делать дальше?"
+        if _names_action(reply):
+            blocked = True
+            reply = ACTION_REFUSAL
 
-        await self._persist_chat(user.id, point.id, "assistant", reply, is_auto=False)
+        await self._persist_chat(
+            user.id, point.id, "assistant", reply,
+            is_auto=False, contains_answer=contains_answer, blocked=blocked,
+        )
         await self._log_ai(
             user.id,
             point.id,
@@ -279,6 +370,8 @@ class AITutorService:
         started = time.perf_counter()
         error: str | None = None
         raw: dict[str, Any] = {}
+        contains_answer = False
+        blocked = False
         try:
             reply, raw = await self._call_provider(messages)
         except Exception as exc:  # noqa: BLE001
@@ -292,12 +385,21 @@ class AITutorService:
         latency_ms = int((time.perf_counter() - started) * 1000)
 
         if _leaks_answer(reply, point):
+            contains_answer = True
+            blocked = True
             reply = (
                 "Давай разберём задачу по шагам, без готового ответа. "
                 "Сначала выпиши числа из условия, потом реши, какое действие подходит."
             )
 
-        await self._persist_chat(user.id, point.id, "assistant", reply, is_auto=True)
+        if _names_action(reply):
+            blocked = True
+            reply = ACTION_REFUSAL
+
+        await self._persist_chat(
+            user.id, point.id, "assistant", reply,
+            is_auto=True, contains_answer=contains_answer, blocked=blocked,
+        )
         await self._log_ai(
             user.id,
             point.id,
@@ -312,9 +414,16 @@ class AITutorService:
         return TutorReply(reply=reply, messages_left=max(0, remaining), auto=True)
 
     async def _persist_chat(
-        self, user_id: int, point_id: int, role: str, content: str, is_auto: bool
+        self,
+        user_id: int,
+        point_id: int,
+        role: str,
+        content: str,
+        is_auto: bool,
+        contains_answer: bool = False,
+        blocked: bool = False,
     ) -> None:
-        """Сохраняет сообщение в ChatMessage."""
+        """Сохраняет сообщение в ChatMessage с пометками для истории 4.4."""
         self.db.add(
             ChatMessage(
                 user_id=user_id,
@@ -322,6 +431,8 @@ class AITutorService:
                 role=role,
                 content=content,
                 is_auto=is_auto,
+                contains_answer=contains_answer,
+                blocked=blocked,
             )
         )
         await self.db.commit()
@@ -347,14 +458,3 @@ class AITutorService:
             )
         )
         await self.db.commit()
-
-
-def _leaks_answer(reply: str, point: Point) -> bool:
-    """Грубая проверка: не назван ли в ответе правильный числовой ответ."""
-    if point.task_type != "numeric":
-        return False
-    try:
-        correct = int(point.correct_answer)
-    except (TypeError, ValueError):
-        return False
-    return bool(re.search(rf"\b{correct}\b", reply))

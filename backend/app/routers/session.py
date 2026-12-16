@@ -12,8 +12,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
 from app.database import get_db
-from app.models import Point, Progress, User
-from app.schemas import SessionOut, RestoreIn
+from app.models import Invitation, Point, Progress, User
+from app.schemas import RestoreIn, SessionOut
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/session", tags=["session"])
@@ -27,7 +27,7 @@ def _generate_session_code() -> str:
 
 
 async def _ensure_progress(db: AsyncSession, user: User) -> None:
-    """Гарантирует наличие записей Progress для всех 8 точек."""
+    """Гарантирует наличие записей Progress для всех 10 точек."""
     points = (await db.execute(select(Point).order_by(Point.order))).scalars().all()
     existing = (
         await db.execute(select(Progress).where(Progress.user_id == user.id))
@@ -47,6 +47,22 @@ async def _ensure_progress(db: AsyncSession, user: User) -> None:
     await db.commit()
 
 
+async def _build_session_out(db: AsyncSession, user: User) -> SessionOut:
+    """Собирает SessionOut с данными приглашения, если ученик в группе."""
+    invitation_name: str | None = None
+    if user.invitation_id is not None:
+        inv = await db.get(Invitation, user.invitation_id)
+        if inv is not None:
+            invitation_name = inv.name
+    return SessionOut(
+        session_code=user.session_code,
+        current_point=user.current_point,
+        is_completed=user.is_completed,
+        invitation_name=invitation_name,
+        journal_number=user.journal_number,
+    )
+
+
 @router.post("/restore", response_model=SessionOut)
 async def restore_session(
     payload: RestoreIn,
@@ -61,10 +77,12 @@ async def restore_session(
     ).scalar_one_or_none()
     if user is None:
         raise HTTPException(
-            status_code=404, detail="Код сессии не найден. Проверьте код и попробуйте снова"
+            status_code=404,
+            detail="Код сессии не найден. Проверьте код и попробуйте снова",
         )
     user.last_seen_at = datetime.now(timezone.utc)
     await db.commit()
+    await db.refresh(user)
     settings = get_settings()
     response.set_cookie(
         settings.cookie_name,
@@ -74,11 +92,7 @@ async def restore_session(
         samesite="lax",
         secure=settings.cookie_secure,
     )
-    return SessionOut(
-        session_code=user.session_code,
-        current_point=user.current_point,
-        is_completed=user.is_completed,
-    )
+    return await _build_session_out(db, user)
 
 
 @router.post("", response_model=SessionOut)
@@ -112,6 +126,7 @@ async def create_or_get_session(
         logger.info("Создана сессия %s", user.session_code)
 
     await _ensure_progress(db, user)
+    await db.refresh(user)
     response.set_cookie(
         settings.cookie_name,
         user.session_code,
@@ -120,8 +135,4 @@ async def create_or_get_session(
         samesite="lax",
         secure=settings.cookie_secure,
     )
-    return SessionOut(
-        session_code=user.session_code,
-        current_point=user.current_point,
-        is_completed=user.is_completed,
-    )
+    return await _build_session_out(db, user)

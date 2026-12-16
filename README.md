@@ -13,7 +13,7 @@ React/Vite сознательно не используются: проект м
 FastAPI, не нужна сборка — запуск одной командой.
 
 ## Запуск (локально)
-
+http://localhost:8000/
 ```bash
 python -m venv .venv
 source .venv/bin/activate          # Windows: .venv\Scripts\activate

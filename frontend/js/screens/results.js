@@ -1,85 +1,80 @@
 /**
- * Финальный экран и сводка для учителя.
+ * Финальный экран и итоги (история 6.1).
  * @module screens/results
  */
 import { getResults } from "../api.js";
 
-/**
- * Рендерит результаты.
- * @param {HTMLElement} root
- * @param {{ onRestart: () => void, showToast: (m:string)=>void }} handlers
- */
-export async function renderResults(root, handlers) {
-  root.innerHTML = `<div class="card"><p>Загрузка результатов…</p></div>`;
-  let data;
+export async function renderResults(root, opts) {
+  const { showToast, onRestart } = opts;
+
+  root.innerHTML = `<div class="card"><p>Загрузка результатов...</p></div>`;
+
+  let res;
   try {
-    data = await getResults();
+    res = await getResults();
   } catch (e) {
-    root.innerHTML = `<div class="card">
-      <p class="error-text">${e.message || "Не удалось загрузить результаты."}</p>
-      <button id="retry" class="btn">Повторить</button>
-    </div>`;
-    root.querySelector("#retry").addEventListener("click", () => renderResults(root, handlers));
+    root.innerHTML = `<div class="card"><p class="error-text">Не удалось загрузить результаты.</p></div>`;
     return;
   }
 
-  const rows = data.teacher_table
-    .map(
-      (r) => `<tr>
-        <td>${r.order}</td>
-        <td>${r.title}</td>
-        <td>${translateStatus(r.status)}</td>
-        <td>${r.attempts_count}</td>
-        <td>${r.hints_used ? "Да" : "Нет"}</td>
-      </tr>`
-    )
-    .join("");
-
   root.innerHTML = `
     <div class="card">
-      <h2 id="results-title">Результаты экскурсии</h2>
-      <p>Решено самостоятельно: <strong>${data.solved_manually}</strong> из ${data.total_points}</p>
-      <p>Решено с помощью: <strong>${data.solved_with_help}</strong></p>
-      <p>Статус: <strong>${data.is_completed ? "Экскурсия завершена" : "В процессе"}</strong></p>
-      <div class="copy-row">
-        <span>Код сессии:</span>
-        <span class="code-badge">${data.session_code}</span>
-        <button class="btn btn-ghost" id="copy-code">Скопировать</button>
+      <h2 id="results-title">${res.is_completed ? "Ты прошёл весь маршрут!" : "Твои результаты"}</h2>
+      
+      ${res.invitation_name ? `
+        <div class="info-badge" style="background: #e6f0f7; padding: 8px 12px; border-radius: 8px; margin-bottom: 16px;">
+          👨‍🏫 Вы в группе учителя: <strong>${res.invitation_name}</strong>. Ваш номер в журнале: <strong>${res.journal_number}</strong>.
+        </div>
+      ` : ''}
+
+      <div style="margin: 16px 0;">
+        <p><strong>Код сессии:</strong> <span class="code-badge">${res.session_code}</span></p>
+        <p style="font-size: 0.9em; color: #666;">Сохраните этот код, чтобы вернуться к результатам на другом устройстве.</p>
       </div>
-      <p style="margin-top:12px"><small>${data.privacy_note}</small></p>
-      <p><small>Учитель может открыть эту страницу с кодом только на устройстве ученика.
-      На другом устройстве появится сообщение: «Результаты доступны только на устройстве ученика».</small></p>
-    </div>
-    <div class="card">
-      <h3>Сводка для учителя</h3>
+
       <table class="results-table">
-        <thead><tr><th>№</th><th>Точка</th><th>Статус</th><th>Попытки</th><th>Подсказки</th></tr></thead>
-        <tbody>${rows}</tbody>
+        <thead>
+          <tr>
+            <th>Точка</th>
+            <th>Статус</th>
+            <th>Попытки</th>
+            <th>Подсказки</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${res.teacher_table.map(t => `
+            <tr>
+              <td>${t.order}. ${t.title}</td>
+              <td>${getStatusText(t.status)}</td>
+              <td>${t.attempts_count}</td>
+              <td>${t.hints_used ? "Да" : "Нет"}</td>
+            </tr>
+          `).join("")}
+        </tbody>
       </table>
-      <button class="btn btn-danger" id="restart" style="margin-top:12px">Начать заново</button>
+
+      <div style="margin-top: 24px; display: flex; gap: 12px; flex-wrap: wrap;">
+        <button id="btn-restart" class="btn">Пройти ещё раз</button>
+        <button id="btn-map" class="btn btn-ghost">На карту</button>
+      </div>
+      
+      <p class="muted" style="margin-top: 16px; font-size: 0.85em;">${res.privacy_note}</p>
     </div>
   `;
 
-  root.querySelector("#copy-code").addEventListener("click", async () => {
-    try {
-      await navigator.clipboard.writeText(data.session_code);
-      handlers.showToast("Код скопирован");
-    } catch {
-      handlers.showToast("Не удалось скопировать");
-    }
-  });
-  root.querySelector("#restart").addEventListener("click", () => {
-    if (confirm("Начать экскурсию заново? Весь прогресс будет сброшен.")) {
-      handlers.onRestart();
-    }
+  root.querySelector("#btn-restart").addEventListener("click", onRestart);
+  root.querySelector("#btn-map").addEventListener("click", () => {
+    // Если есть колбэк на карту, можно вызвать его, но проще просто перезагрузить
+    window.location.href = "/";
   });
 }
 
-function translateStatus(s) {
-  return {
-    locked: "Заблокировано",
+function getStatusText(status) {
+  const map = {
+    solved: "Самостоятельно",
+    solved_with_help: "С помощью",
+    locked: "Закрыто",
     available: "В процессе",
-    solved: "Решено самостоятельно",
-    solved_with_help: "Решено с помощью",
-  }[s] || s;
+  };
+  return map[status] || status;
 }

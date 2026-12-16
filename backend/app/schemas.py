@@ -7,19 +7,33 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
+# ---------------------------------------------------------------------------
+# Сессия ученика
+# ---------------------------------------------------------------------------
+
 class SessionOut(BaseModel):
-    """Ответ по сессии."""
+    """Ответ по сессии ученика.
+
+    ``invitation_name`` и ``journal_number`` заполняются, если ученик
+    привязан к приглашению учителя (истории 6.14, 6.15).
+    """
 
     session_code: str
     current_point: int
     is_completed: bool
+    invitation_name: str | None = None
+    journal_number: int | None = None
 
 
 class RestoreIn(BaseModel):
-    """Входной код сессии для восстановления."""
+    """Входной код сессии для восстановления (история 6.4)."""
 
     session_code: str = Field(min_length=1, max_length=8)
 
+
+# ---------------------------------------------------------------------------
+# Точки маршрута
+# ---------------------------------------------------------------------------
 
 class PointBrief(BaseModel):
     """Краткие данные точки для карты."""
@@ -32,7 +46,7 @@ class PointBrief(BaseModel):
 
 
 class PointsListOut(BaseModel):
-    """Список точек с прогрессом."""
+    """Список 10 точек с прогрессом."""
 
     points: list[PointBrief]
     current_point: int
@@ -40,11 +54,16 @@ class PointsListOut(BaseModel):
 
 
 class PointDetailOut(BaseModel):
-    """Детали точки без правильного ответа."""
+    """Детали точки без правильного ответа.
+
+    ``story_text`` и ``fact_text`` фронтенд показывает только после
+    верного ответа (истории 2.1, 2.2). ``task_text`` показывается сразу.
+    """
 
     order: int
     title: str
     story_text: str
+    fact_text: str
     text_description: str
     lat: float
     lon: float
@@ -60,6 +79,10 @@ class PointDetailOut(BaseModel):
     auto_tutor_triggered: bool
     can_show_solution: bool
 
+
+# ---------------------------------------------------------------------------
+# Ответы и решения
+# ---------------------------------------------------------------------------
 
 class AnswerIn(BaseModel):
     """Ответ ученика."""
@@ -79,12 +102,16 @@ class AnswerOut(BaseModel):
 
 
 class SolutionOut(BaseModel):
-    """Пошаговое решение."""
+    """Пошаговое решение (история 3.2)."""
 
     steps: list[str]
     correct_answer: int | str
     status: Literal["solved_with_help"]
 
+
+# ---------------------------------------------------------------------------
+# Сброс прогресса
+# ---------------------------------------------------------------------------
 
 class ResetIn(BaseModel):
     """Сброс прогресса."""
@@ -99,6 +126,10 @@ class ResetOut(BaseModel):
     current_point: int
     is_completed: bool
 
+
+# ---------------------------------------------------------------------------
+# ИИ-наставник
+# ---------------------------------------------------------------------------
 
 class ChatIn(BaseModel):
     """Сообщение ученика в ИИ-чат."""
@@ -117,11 +148,13 @@ class ChatIn(BaseModel):
 
 
 class ChatMessageOut(BaseModel):
-    """Сообщение диалога."""
+    """Сообщение диалога (история 4.4)."""
 
     role: Literal["user", "assistant", "system"]
     content: str
     is_auto: bool
+    contains_answer: bool = False
+    blocked: bool = False
     created_at: datetime
 
     model_config = ConfigDict(from_attributes=True)
@@ -136,8 +169,12 @@ class ChatOut(BaseModel):
     history: list[ChatMessageOut] = []
 
 
+# ---------------------------------------------------------------------------
+# Результаты ученика и сводка для учителя
+# ---------------------------------------------------------------------------
+
 class TeacherPointRow(BaseModel):
-    """Строка сводки для учителя."""
+    """Строка сводки по точке."""
 
     order: int
     title: str
@@ -147,7 +184,11 @@ class TeacherPointRow(BaseModel):
 
 
 class ResultsOut(BaseModel):
-    """Итоги и сводка."""
+    """Итоги ученика (история 6.1).
+
+    ``invitation_name`` и ``journal_number`` заполняются, если ученик
+    в группе учителя.
+    """
 
     session_code: str
     total_points: int
@@ -156,7 +197,13 @@ class ResultsOut(BaseModel):
     is_completed: bool
     teacher_table: list[TeacherPointRow]
     privacy_note: str
+    invitation_name: str | None = None
+    journal_number: int | None = None
 
+
+# ---------------------------------------------------------------------------
+# Health-check
+# ---------------------------------------------------------------------------
 
 class HealthOut(BaseModel):
     """Health-check."""
@@ -164,3 +211,155 @@ class HealthOut(BaseModel):
     status: str
     ai_enabled: bool
     yandex_maps_enabled: bool
+    is_active: bool = False  # новое: сервис подсказок включён
+
+
+# ---------------------------------------------------------------------------
+# Учитель: приглашения и ученики (Эпик 6)
+# ---------------------------------------------------------------------------
+
+class InvitationCreateIn(BaseModel):
+    """Создание приглашения (история 6.7).
+
+    ``teacher_code`` опционален: если учитель уже создавал приглашение,
+    он передаёт свой код (10 символов), чтобы новое приглашение
+    привязалось к тому же учителю.
+    """
+
+    name: str = Field(min_length=1, max_length=50)
+    teacher_code: str | None = Field(default=None, min_length=10, max_length=10)
+
+
+class InvitationCreateOut(BaseModel):
+    """Ответ на создание приглашения."""
+
+    teacher_code: str
+    token: str
+    code: str
+    link: str
+
+
+class InvitationBrief(BaseModel):
+    """Краткие данные приглашения для списка."""
+
+    id: int
+    token: str
+    code: str
+    name: str
+    is_active: bool
+    created_at: datetime
+
+
+class InvitationListOut(BaseModel):
+    """Список приглашений учителя (история 6.8)."""
+
+    teacher_code: str
+    teacher_name: str
+    invitations: list[InvitationBrief]
+
+
+class PointStatusOut(BaseModel):
+    """Статус точки у ученика."""
+
+    status: str
+    attempts: int
+    hints_used: bool
+
+
+class StudentRowOut(BaseModel):
+    """Строка ученика в списке учителя (история 6.9)."""
+
+    user_id: int
+    journal_number: int | None
+    session_code: str
+    current_point: int
+    is_completed: bool
+    journal_released: bool = False
+    point_statuses: dict[int, PointStatusOut] = {}
+
+
+class InvitationDetailOut(BaseModel):
+    """Детали приглашения со списком учеников."""
+
+    token: str
+    name: str
+    is_active: bool
+    students: list[StudentRowOut]
+
+
+class FreeNumbersOut(BaseModel):
+    """Список свободных номеров в журнале (истории 6.10, 6.11, 6.14)."""
+
+    free_numbers: list[int]
+    total: int
+
+
+class TeacherRestoreIn(BaseModel):
+    """Вход по коду учителя (история 6.8)."""
+
+    teacher_code: str = Field(min_length=10, max_length=10)
+
+
+class ReleaseNumberIn(BaseModel):
+    """Освобождение номера (история 6.10)."""
+
+    confirm: bool = True
+
+
+class ReleaseNumberOut(BaseModel):
+    """Результат освобождения номера."""
+
+    ok: bool
+    message: str
+
+
+class AddStudentIn(BaseModel):
+    """Добавление ученика по коду сессии (история 6.11)."""
+
+    session_code: str = Field(min_length=8, max_length=8)
+    journal_number: int = Field(ge=1, le=30)
+
+
+class CloseInvitationIn(BaseModel):
+    """Закрытие приглашения (история 6.12)."""
+
+    confirm: bool = True
+
+
+class DeleteInvitationIn(BaseModel):
+    """Удаление приглашения (история 6.13)."""
+
+    confirm: bool = True
+
+
+# ---------------------------------------------------------------------------
+# Вход ученика по приглашению (истории 6.14, 6.15)
+# ---------------------------------------------------------------------------
+
+class JoinByTokenIn(BaseModel):
+    """Вход по ссылке-приглашению (история 6.14)."""
+
+    journal_number: int = Field(ge=1, le=30)
+
+
+class JoinByCodeIn(BaseModel):
+    """Вход по коду приглашения (история 6.15)."""
+
+    code: str = Field(min_length=6, max_length=6)
+    journal_number: int = Field(ge=1, le=30)
+
+    @field_validator("code")
+    @classmethod
+    def strip_code(cls, v: str) -> str:
+        """Убирает пробелы и приводит к верхнему регистру."""
+        v = v.strip().upper()
+        if len(v) != 6:
+            raise ValueError("Код приглашения должен содержать 6 символов")
+        return v
+
+class IntroOut(BaseModel):
+    """Вводная сказка (история 1.1)."""
+
+    text: str
+    photos: list[str]
+    audio_url: str

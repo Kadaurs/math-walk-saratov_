@@ -1,13 +1,12 @@
 /**
- * Плеер панорамы Яндекс.Карт (API ymaps3 / panorama.locate).
- * Работает без ключа? Нет — в этом случае сразу fallback в текстовый режим.
+ * Плеер панорамы Яндекс.Карт (API v2.1).
  * @module panorama
  */
 
 let ymapsLoaded = null;
 
 /**
- * Динамически подгружает API Яндекс.Карт.
+ * Динамически подгружает API Яндекс.Карт v2.1.
  * @param {string} apiKey
  * @returns {Promise<boolean>}
  */
@@ -19,13 +18,15 @@ export function loadYmaps(apiKey) {
       return;
     }
     const script = document.createElement("script");
-    script.src = `https://api-maps.yandex.ru/v3/?apikey=${encodeURIComponent(apiKey)}&lang=ru_RU`;
+    script.src = `https://api-maps.yandex.ru/2.1/?apikey=${encodeURIComponent(apiKey)}&lang=ru_RU&load=package.full,panorama.isSupported,panorama.locate,panorama.Player`;
     script.async = true;
-    script.onload = () => resolve(true);
+    script.onload = () => {
+      window.ymaps.ready(() => resolve(true));
+    };
     script.onerror = () => resolve(false);
     document.head.appendChild(script);
     // Таймаут на случай медленной сети
-    setTimeout(() => resolve(!!window.ymaps3), 8000);
+    setTimeout(() => resolve(!!window.ymaps), 8000);
   });
   return ymapsLoaded;
 }
@@ -39,43 +40,29 @@ export function loadYmaps(apiKey) {
  */
 export async function initPanorama(container, coords, onError) {
   const ready = await loadYmaps(window.__YANDEX_MAPS_KEY__ || "");
-  if (!ready || !window.ymaps3) {
+  if (!ready || !window.ymaps) {
     onError?.(new Error("Панорама недоступна"));
     return null;
   }
   try {
-    await window.ymaps3.ready;
-    const { panorama } = window.ymaps3;
-    const layer = await panorama.locate({
-      center: [coords.lat, coords.lon],
-      span: [0.03, 0.03],
-    });
-    if (!layer || layer.length === 0) {
+    // Ищем панораму по координатам
+    const panoramas = await window.ymaps.panorama.locate([coords.lat, coords.lon]);
+    if (!panoramas || panoramas.length === 0) {
       onError?.(new Error("Точная панорама не найдена"));
       return null;
     }
-    const pano = layer[0];
-    const viewer = new panorama.Panorama(container, {
-      position: { ...pano.position, ...(coords.heading ? { heading: coords.heading } : {}) },
-      layer: pano.layer,
-      controls: ["panoramaRotate", "panoramaZoom"],
-      direction: coords.heading ?? 0,
+    const pano = panoramas[0];
+    const player = new window.ymaps.panorama.Player(container, pano, {
+      direction: [coords.heading, coords.pitch],
     });
     return {
-      reset() {
-        try {
-          viewer.setPosition({
-            ...viewer.getPosition(),
-            direction: coords.heading ?? 0,
-          });
-        } catch {
-          /* noop */
-        }
+      reset: () => {
+        // Сброс направления
+        player.setDirection([coords.heading, coords.pitch]);
       },
     };
   } catch (e) {
-    console.warn("Ошибка панорамы:", e);
-    onError?.(e instanceof Error ? e : new Error(String(e)));
+    onError?.(e);
     return null;
   }
 }
